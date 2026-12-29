@@ -250,6 +250,8 @@ void Core::apiError(int status, const char* body, size_t length, uint32_t retryA
     retry = retryAfterSeconds ? retryAfterSeconds : 10;
   } else if (status == 401 || status == 403 || status == 404 || status == 400) {
     retry = 60;  // the key, the room or the options: needs someone to change something
+  } else if (status == 402) {
+    retry = 15 * 60;  // usage_limit_reached, spend_cap_reached: a billing state, changed by a person, not a retry
   } else if (status == 409) {
     retry = retryAfterSeconds ? retryAfterSeconds : 30;  // a limit: room_full, too_many_connections...
   } else {
@@ -368,6 +370,13 @@ void Core::onFrame(JsonDocument& doc, uint32_t now) {
   if (std::strcmp(t, "error") == 0) {
     const char* code = frame["code"] | "unavailable";
     const char* message = frame["message"] | "";
+    // Another device connected with this identity and took its place. Taking it back would only start the
+    // two evicting each other, forever: end the connection; the app decides whether to connect again.
+    if (std::strcmp(code, "superseded") == 0) {
+      for (auto& handler : errorHandlers_) handler(code, message, 0);
+      disconnect(now);
+      return;
+    }
     uint32_t retry = frame["retry"] | 10;
     reconnectDelayMs_ = retry * 1000;
     errorDelay_ = true;
@@ -467,10 +476,16 @@ void Core::onData(JsonObjectConst frame, uint32_t now) {
   } else {
     return;
   }
+  auto range = topicHandlers_.equal_range(message.topic);
+  // dh.* is the platform's own (v1 heartbeats and the like): only a handler for that exact topic sees it,
+  // never "*" and never a failsafe, so it can't count as a command.
+  if (message.topic.compare(0, 3, "dh.") == 0) {
+    for (auto it = range.first; it != range.second; ++it) it->second(message);
+    return;
+  }
   // The failsafe sees input before the app's handlers, so `active()` is current inside them.
   const bool up = linkUp();
   for (auto& f : failsafes_) f.input(message.topic, message.from, message.hasSender, up, estop_.active, now);
-  auto range = topicHandlers_.equal_range(message.topic);
   for (auto it = range.first; it != range.second; ++it) it->second(message);
   auto all = topicHandlers_.equal_range("*");
   for (auto it = all.first; it != all.second; ++it) it->second(message);

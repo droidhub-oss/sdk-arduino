@@ -163,6 +163,40 @@ void test_data_reaches_topic_and_star_handlers() {
   TEST_ASSERT_EQUAL_HEX8(0x01, all[1].data()[2]);
 }
 
+void test_reserved_topics_reach_only_their_own_handler() {
+  Harness h;
+  h.ready();
+  std::vector<std::string> exact, all;
+  h.core.data.on("dh.hb", [&](const Message& m) { exact.push_back(m.topic); });
+  h.core.data.on("*", [&](const Message& m) { all.push_back(m.topic); });
+  Watch w(h.core, opts(40, {"*"}));
+  h.feed(R"({"t":"data","topic":"dh.hb","from":"robot","text":"1"})");
+  TEST_ASSERT_EQUAL(1, exact.size());
+  TEST_ASSERT_EQUAL_MESSAGE(0, all.size(), "\"*\" doesn't see dh.*");
+  TEST_ASSERT_EQUAL_MESSAGE(FailsafeState::Idle, w.f->state(), "a dh.* message isn't failsafe input");
+  h.feed(R"({"t":"data","topic":"drive","from":"pilot","text":"1"})");
+  TEST_ASSERT_EQUAL(1, all.size());
+  TEST_ASSERT_EQUAL(FailsafeState::Active, w.f->state());
+}
+
+void test_superseded_ends_the_connection() {
+  Harness h;
+  h.ready();
+  std::string code;
+  uint32_t retry = 99;
+  h.core.onError([&](const char* c, const char*, uint32_t r) {
+    code = c;
+    retry = r;
+  });
+  h.feed(R"({"t":"error","code":"superseded","message":"another device took this identity","retry":10})");
+  h.core.closed(h.now);
+  TEST_ASSERT_EQUAL_STRING("superseded", code.c_str());
+  TEST_ASSERT_EQUAL(0, retry);
+  TEST_ASSERT_EQUAL(State::Disconnected, h.core.state());
+  h.advance(60 * 1000);
+  TEST_ASSERT_FALSE_MESSAGE(h.take(), "no rejoin: two devices with one identity would evict each other forever");
+}
+
 void test_data_before_ready_is_ignored() {
   Harness h;
   int count = 0;
@@ -401,6 +435,7 @@ void test_api_refusals_wait_as_long_as_they_deserve() {
   } cases[] = {
       {401, R"({"error":{"code":"unauthorized","message":"nope"}})", 0, "unauthorized:60"},
       {403, R"({"error":{"code":"identity_fixed","message":"x"}})", 0, "identity_fixed:60"},
+      {402, R"({"error":{"code":"usage_limit_reached","message":"used up"}})", 0, "usage_limit_reached:900"},
       {409, R"({"error":{"code":"room_full","message":"full"}})", 0, "room_full:30"},
       {429, R"({"error":{"code":"rate_limited","message":"slow"}})", 5, "rate_limited:5"},
       {503, "Service Unavailable", 0, "http_error:1"},
@@ -608,6 +643,8 @@ int main() {
   RUN_TEST(test_every_connection_gets_a_new_grant);
   RUN_TEST(test_ready_puts_the_connection_in_the_room);
   RUN_TEST(test_data_reaches_topic_and_star_handlers);
+  RUN_TEST(test_reserved_topics_reach_only_their_own_handler);
+  RUN_TEST(test_superseded_ends_the_connection);
   RUN_TEST(test_data_before_ready_is_ignored);
   RUN_TEST(test_send_checks_then_writes_the_frame);
   RUN_TEST(test_rpc_request_is_answered);

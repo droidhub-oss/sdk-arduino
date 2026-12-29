@@ -4,6 +4,31 @@ Every version of the library, newest first. A release tag `vX.Y.Z` needs a secti
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-29
+
+Fixes. Sketches written for 0.1.0 compile and run without changes; two of them behave differently, below.
+
+### Behaviour that changed
+
+- `removed` ends the connection, as `superseded` does. In 0.1.0 a removed board came back 30 seconds later. To join again, call `connect()` from your `loop()` and then make your failsafes again, or restart the board.
+- `req.reply()` returns the same answer each time. In 0.1.0 a second call threw the first one away.
+
+### Fixed
+
+- A message over about 15 KiB as JSON (15 KiB of text, or 11 KiB of bytes) disconnected every board it reached. A board now receives messages up to the platform's 15 KiB. One that doesn't fit in its free memory is skipped and reported to `onError` as `out_of_memory`, and the connection stays up.
+- `data.send()` takes 15 KiB of any bytes or text. Bytes over 11.9 KiB, and text with many quotes, returned `NotConnected`; over the limit it's now `TooLarge`. Sending takes about a third of the memory it did.
+- Text that isn't UTF-8, such as noise from a serial port, disconnected the board that sent it. It now arrives as the bytes it is.
+- Bytes with zeros in them could arrive cut short.
+- `rpc.call()` returns `Estopped` at once during an e-stop, and `TooLarge` for a payload over the limit. An answer too large to send reaches the caller as `rpc_error` instead of a timeout.
+- `begin()` accepts a key with spaces or newlines around it.
+- A room with over about 140 others kept the board out.
+- A socket was left open, with its memory, each time the relay didn't answer or `connect()` was called while connected.
+
+### Documentation
+
+- `superseded` ends the connection; it isn't retried after 10 seconds.
+- The library works with the Arduino-ESP32 core 3 or later, turns Wi-Fi power save off even when the sketch manages Wi-Fi, and needs another partition scheme on boards without Minimal SPIFFS, such as the XIAO ESP32-C6.
+
 ## [0.1.0] - 2026-12-29
 
 First version.
@@ -15,4 +40,5 @@ First version.
 - API requests wait up to 60 seconds (`setHttpTimeout(ms)`) and name the SDK: `DroidHub-SDK: arduino/<version>`.
 - Examples: Basic and Rover.
 
+[0.1.1]: https://github.com/droidhub-oss/sdk-arduino/releases/tag/v0.1.1
 [0.1.0]: https://github.com/droidhub-oss/sdk-arduino/releases/tag/v0.1.0

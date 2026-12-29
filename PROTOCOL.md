@@ -26,19 +26,28 @@ Endpoint: `wss://<relay>/v1/connect` (plain `ws://` for local development).
 
 ## Framing
 
-- Every frame is a WebSocket **TEXT** frame holding one UTF-8 JSON object
+- Every frame is a WebSocket **TEXT** message holding one UTF-8 JSON object
   with a `t` (type) field. Unknown `t` values and unknown fields are ignored
-  on both sides.
-- Frames are at most 16 KiB. A data payload is at most 15 KiB before base64.
+  on both sides. A message that isn't UTF-8 closes the socket (RFC 6455).
+- A data payload is at most 15 KiB (15,360 bytes) before any encoding.
 - A data payload travels as `text` (a UTF-8 string, used as is) or `b64`
-  (base64 of the bytes). Exactly one of the two.
+  (base64 of the bytes). Exactly one of the two. Text can arrive as `b64`: a
+  large one goes that way when its JSON escapes would make it longer.
+- A client's frame is at most 32 KiB, which fits 15 KiB in base64 with its
+  topic and recipients.
+- The relay sends anything over 15 KiB as a **fragmented** WebSocket message
+  (RFC 6455, 5.4) in parts of 4 KiB, and everything else in one part. The
+  ESP32's WebSocket library closes the socket on a single part over 15 KiB,
+  before the client sees it. A client puts the parts together, or ignores a
+  message it has no memory for. 15 KiB of data arrives as 15 to 21 KiB of
+  JSON; a `ready` or an RPC payload can be longer.
 
 ## Client → relay
 
 ### `hello`: the first frame, within 10 s of the socket opening
 
 ```json
-{"t":"hello","v":1,"sdk":"droidhub-arduino/0.1.0","board":"esp32c6","rpc":["battery"],"grant":{…}}
+{"t":"hello","v":1,"sdk":"arduino/0.1.1","board":"esp32c6","rpc":["battery"],"grant":{…}}
 ```
 
 | field | |
@@ -160,10 +169,16 @@ gets `rpc_unknown_method`.
 | `unsupported_transport` | 60 | not a LiveKit grant for this relay's media servers |
 | `data_only` | 60 | the grant allows media: connect with `can: ["data.publish"]` |
 | `grant_rejected` | 1 | the media server refused the grant: get a new one |
-| `superseded` | 10 | the same identity connected to the room again from elsewhere |
-| `removed` | 30 | the connection was removed from the room |
+| `superseded` | 10 | the same identity connected to the room again from elsewhere: **don't rejoin** |
+| `removed` | 30 | the connection was removed from the room, or the room was deleted: **don't rejoin** |
 | `unavailable` | 10 | the relay couldn't reach the room |
 | `shutting_down` | 5 | the relay is restarting |
+
+`superseded` and `removed` end the connection: a client reports them to its
+app and doesn't come back by itself, whatever `retry` says (two clients with
+one identity would evict each other forever, and a removal would undo itself).
+`retry` is there for version 0.1.0 of the Arduino library, which rejoins 30 s
+after `removed`.
 
 Refusals from the API itself (an invalid key, a full room) come back on the
 `connect` request, before the relay is involved, with the API's usual error

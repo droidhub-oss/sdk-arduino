@@ -1,0 +1,18 @@
+{
+  "name": "DroidHub",
+  "version": "0.1.0",
+  "description": "Join a DroidHub room for control from an ESP32: receive commands on topics, send data, answer and make RPC calls, follow the e-stop, and stop safely when commands stop. Same keys and auth as the JavaScript SDK; no WebRTC on the chip.",
+  "keywords": "droidhub, robotics, iot, control, websocket, rpc, failsafe, esp32",
+  "repository": { "type": "git", "url": "https://github.com/droidhub-oss/sdk-arduino.git" },
+  "homepage": "https://platform.droidhub.cloud/docs",
+  "license": "MIT",
+  "authors": [{ "name": "DroidHub", "maintainer": true }],
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "dependencies": {
+    "bblanchon/ArduinoJson": "^7.4.2",
+    "links2004/WebSockets": "^2.4.1"
+  },
+  "build": { "flags": "-std=gnu++17", "unflags": "-std=gnu++11" },
+  "export": { "exclude": ["test", "tools", ".github", "platformio.ini", ".pio"] }
+}

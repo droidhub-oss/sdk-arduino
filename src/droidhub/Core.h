@@ -1,0 +1,224 @@
+// A DroidHub connection without any network code. It authenticates the way
+// every DroidHub SDK does (the key as a Bearer token to API v2), asks for a
+// connect grant, and holds the room connection through the data relay
+// (PROTOCOL.md): HTTP requests and frames out, answers and frames in, timers
+// on tick(). The Arduino class (DroidHub.h) does the networking; another
+// platform can do its own.
+#pragma once
+
+#include <list>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "Failsafe.h"
+#include "Types.h"
+
+#ifndef DROIDHUB_VERSION
+#define DROIDHUB_VERSION "0.1.0"
+#endif
+
+namespace droidhub {
+
+class Core {
+ public:
+  /** Writes one text frame to the socket; false if it couldn't. */
+  using FrameWriter = std::function<bool(const std::string& frame)>;
+
+  Core();
+  virtual ~Core() = default;
+  Core(const Core&) = delete;
+  Core& operator=(const Core&) = delete;
+
+  // ------------------------------------------------------------ the room
+
+  /** Connected while in the room. */
+  State state() const { return state_; }
+  bool connected() const { return state_ == State::Connected; }
+  /** The room's id, once connected. */
+  const std::string& roomId() const { return roomId_; }
+  /** This connection's identity in the room, once connected. */
+  const std::string& identity() const { return identity_; }
+  /** What this connection may do now ("data.publish", ...). Follows the server's changes. */
+  const std::vector<std::string>& can() const { return can_; }
+  bool can(const char* capability) const;
+  /** The room's e-stop. While active, nobody can send data. */
+  const Estop& estop() const { return estop_; }
+  /** Everyone else in the room right now. */
+  const std::vector<Participant>& participants() const { return participants_; }
+
+  // ------------------------------------------------------------ data
+
+  class Data {
+   public:
+    explicit Data(Core& core) : core_(core) {}
+    /** Send text (often JSON) on a topic. Needs data.publish; refused while e-stopped. */
+    Result send(const char* topic, const char* text, const SendOptions& options = SendOptions());
+    Result send(const char* topic, const std::string& text, const SendOptions& options = SendOptions());
+    /** Send bytes on a topic. */
+    Result send(const char* topic, const uint8_t* data, size_t length, const SendOptions& options = SendOptions());
+    /** Send a JSON document on a topic. */
+    Result send(const char* topic, const JsonDocument& doc, const SendOptions& options = SendOptions());
+    /** Receive one topic, or every topic with "*". */
+    void on(const char* topic, MessageHandler handler);
+
+   private:
+    Core& core_;
+  };
+  Data data{*this};
+
+  // ------------------------------------------------------------ RPC
+
+  class Rpc {
+   public:
+    explicit Rpc(Core& core) : core_(core) {}
+    /** Answer `method` for anyone in the room who calls it. One handler per method. */
+    void handle(const char* method, RpcHandler handler);
+    /** Call `method` on the connection named `identity`; `done` gets the answer or the failure. */
+    Result call(const char* identity, const char* method, const JsonDocument& payload, RpcCallback done,
+                uint32_t timeoutMs = 10000);
+    /** Call with no payload. */
+    Result call(const char* identity, const char* method, RpcCallback done, uint32_t timeoutMs = 10000);
+
+   private:
+    Core& core_;
+  };
+  Rpc rpc{*this};
+
+  // ------------------------------------------------------------ safety
+
+  /**
+   * For machines that move: stop after options.timeoutMs without input on
+   * options.topics, when the sender leaves, on the e-stop and when the link
+   * drops. The reference stays valid until disconnect().
+   */
+  Failsafe& failsafe(const FailsafeOptions& options = FailsafeOptions());
+
+  // ------------------------------------------------------------ events
+
+  void onState(StateHandler handler) { stateHandlers_.push_back(std::move(handler)); }
+  void onEstop(EstopHandler handler) { estopHandlers_.push_back(std::move(handler)); }
+  void onCapabilities(CapabilitiesHandler handler) { canHandlers_.push_back(std::move(handler)); }
+  void onParticipantJoined(ParticipantHandler handler) { joinedHandlers_.push_back(std::move(handler)); }
+  void onParticipantLeft(ParticipantHandler handler) { leftHandlers_.push_back(std::move(handler)); }
+  void onParticipantUpdated(ParticipantHandler handler) { updatedHandlers_.push_back(std::move(handler)); }
+  /** The API or the relay refused the connection (then it retries after retrySeconds), or the room refused a message (retry 0). */
+  void onError(ErrorHandler handler) { errorHandlers_.push_back(std::move(handler)); }
+
+  // ------------------------------------------------------------ joining
+
+  /**
+   * The key (an API key or a stream key) and the API it belongs to, like
+   * `new DroidHub({ key, baseUrl })`. `relayUrl` carries the connection;
+   * `board` describes the client to the relay.
+   */
+  void configure(const std::string& key, const std::string& baseUrl, const std::string& relayUrl, const std::string& board);
+  /**
+   * Join a room, like `dh.room(roomId).connect(options)`. With an empty
+   * roomId a stream key joins its own room (found with GET /api/v2/key).
+   * Reconnects by itself, with a new grant each time, until disconnect().
+   */
+  Result connect(const std::string& roomId, const ConnectOptions& options, uint32_t now);
+  /** Leave for good: Disconnected, failsafes stop and close. */
+  void disconnect(uint32_t now);
+  bool started() const { return started_; }
+
+  // ------------------------------------------------------------ for transports
+
+  /** The next HTTPS request to make, once. Answer it with httpResponse(). */
+  bool takeHttpRequest(HttpRequest& out);
+  /** The answer: its status (0 when there was none), body and Retry-After seconds. */
+  void httpResponse(int status, const char* body, size_t length, uint32_t retryAfterSeconds, uint32_t now);
+  /** True once when it's time to open the socket to relayUrl(). */
+  bool takeSocketRequest();
+  /** True from takeSocketRequest() until that socket's close: the time to run the socket. */
+  bool wantsSocket() const { return phase_ == Phase::Socket; }
+  const std::string& relayUrl() const { return relayUrl_; }
+  void setRelayUrl(const std::string& url) { relayUrl_ = url; }
+  void setWriter(FrameWriter writer) { writer_ = std::move(writer); }
+  /** The socket opened: send the hello with the grant. */
+  void opened(uint32_t now);
+  /** The socket closed (or a heartbeat declared it dead). */
+  void closed(uint32_t now);
+  /** A text frame arrived. */
+  void received(const char* text, size_t length, uint32_t now);
+  /** Run timers: failsafes, call timeouts, the hello deadline. Call often. */
+  void tick(uint32_t now);
+  /** How long the next attempt waits, after the last failure. */
+  uint32_t reconnectDelayMs() const { return reconnectDelayMs_; }
+  /** For jitter; defaults to rand(). */
+  void setRandom(std::function<uint32_t()> random) { random_ = std::move(random); }
+
+ private:
+  struct PendingCall {
+    RpcCallback done;
+    uint32_t deadline;
+  };
+
+  enum class Phase : uint8_t { Idle, Waiting, NeedWhoami, AwaitWhoami, NeedGrant, AwaitGrant, NeedSocket, Socket };
+
+  void setState(State state);
+  void retryIn(uint32_t ms, uint32_t now);
+  void apiError(int status, const char* body, size_t length, uint32_t retryAfterSeconds, uint32_t now);
+  bool write(const JsonDocument& doc);
+  Result canSend(const char* topic) const;
+  Result sendPayload(const char* topic, const char* field, const std::string& value, const SendOptions& options);
+  void onFrame(JsonDocument& frame, uint32_t now);
+  void onReady(JsonObjectConst frame, uint32_t now);
+  void onData(JsonObjectConst frame, uint32_t now);
+  void onRequest(JsonObjectConst frame);
+  void onResult(JsonObjectConst frame);
+  void linkDown(uint32_t now);
+  void failCalls(const char* code, const char* message);
+  void backoff();
+  bool linkUp() const { return state_ == State::Connected; }
+  static Participant participantFrom(JsonObjectConst p);
+  static std::vector<std::string> stringsFrom(JsonArrayConst a);
+
+  std::string key_;
+  std::string baseUrl_;
+  std::string relayUrl_;
+  std::string board_;
+  std::string roomId_;
+  ConnectOptions options_;
+  Phase phase_ = Phase::Idle;
+  uint32_t retryAt_ = 0;
+  /** The connect grant for the next socket, as the API sent it. */
+  std::string grant_;
+  bool started_ = false;
+  bool helloSent_ = false;
+  bool ended_ = false;
+  /** The error frame on this socket set reconnectDelayMs_. */
+  bool errorDelay_ = false;
+  /** The latest time the transport gave, for deadlines set between ticks. */
+  uint32_t now_ = 0;
+  State state_ = State::Disconnected;
+  std::string identity_;
+  std::vector<std::string> can_;
+  Estop estop_;
+  std::vector<Participant> participants_;
+  FrameWriter writer_;
+  std::function<uint32_t()> random_;
+  uint32_t backoffMs_ = 1000;
+  uint32_t reconnectDelayMs_ = 1000;
+  uint32_t nextCallId_ = 1;
+
+  std::multimap<std::string, MessageHandler> topicHandlers_;
+  std::map<std::string, RpcHandler> methods_;
+  std::map<uint32_t, PendingCall> calls_;
+  std::list<Failsafe> failsafes_;
+  std::vector<StateHandler> stateHandlers_;
+  std::vector<EstopHandler> estopHandlers_;
+  std::vector<CapabilitiesHandler> canHandlers_;
+  std::vector<ParticipantHandler> joinedHandlers_;
+  std::vector<ParticipantHandler> leftHandlers_;
+  std::vector<ParticipantHandler> updatedHandlers_;
+  std::vector<ErrorHandler> errorHandlers_;
+};
+
+std::string base64Encode(const uint8_t* data, size_t length);
+/** A URL path segment, escaped as encodeURIComponent escapes it. */
+std::string pathSegment(const std::string& value);
+bool base64Decode(const char* text, std::string& out);
+
+}  // namespace droidhub

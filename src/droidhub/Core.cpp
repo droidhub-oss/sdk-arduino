@@ -108,6 +108,8 @@ const char* toString(Result result) {
       return "invalid_request";
     case Result::TooLarge:
       return "payload_too_large";
+    case Result::InvalidKey:
+      return "invalid_key";
   }
   return "unknown";
 }
@@ -120,7 +122,9 @@ bool Core::can(const char* capability) const {
 
 void Core::configure(const std::string& key, const std::string& baseUrl, const std::string& relayUrl,
                      const std::string& board) {
-  key_ = key;
+  // A key pasted from the console often brings a space or a newline with it.
+  const size_t first = key.find_first_not_of(" \t\r\n");
+  key_ = first == std::string::npos ? std::string() : key.substr(first, key.find_last_not_of(" \t\r\n") - first + 1);
   baseUrl_ = baseUrl;
   while (!baseUrl_.empty() && baseUrl_.back() == '/') baseUrl_.pop_back();
   relayUrl_ = relayUrl;
@@ -145,7 +149,7 @@ bool Core::write(const JsonDocument& doc) {
 
 Result Core::connect(const std::string& roomId, const ConnectOptions& options, uint32_t now) {
   now_ = now;
-  if (key_.rfind("dh_api_", 0) != 0 && key_.rfind("dh_sk_", 0) != 0) return Result::InvalidRequest;
+  if (key_.rfind("dh_api_", 0) != 0 && key_.rfind("dh_sk_", 0) != 0) return Result::InvalidKey;
   // A stream key knows its room; an API key reaches many, so it names one.
   if (roomId.empty() && key_.rfind("dh_sk_", 0) != 0) return Result::InvalidRequest;
   if (key_.rfind("dh_api_", 0) == 0 && options.identity.empty()) return Result::InvalidRequest;

@@ -147,7 +147,7 @@ once.
 |---|---|
 | `wifi(ssid, password, hostname?)` | Optional: join and keep a Wi-Fi network (power save off, a stop the moment it drops, a radio restart when a join gets stuck). Skip it if your sketch manages Wi-Fi. |
 | `begin(key, baseUrl?)` | The key, like `new DroidHub({ key, baseUrl })`: an API key or a stream key. `baseUrl` defaults to `https://platform.droidhub.cloud`. Nothing connects yet. |
-| `connect(roomId?, options?)` | Join a room, like `dh.room(roomId).connect(options)`. A stream key joins its own room when `roomId` is null (found with `GET /api/v2/key`, like `dh.whoami()`). An API key names the room and `options.identity`. Reconnects by itself, with a new grant each time. |
+| `connect(roomId?, options?)` | Join a room, like `dh.room(roomId).connect(options)`. A stream key joins its own room when `roomId` is null (found with `GET /api/v2/key`, like `dh.whoami()`). An API key names the room and `options.identity`. Returns `InvalidKey` for a key that isn't a DroidHub key and `InvalidRequest` for a missing room or identity, before any request. Reconnects by itself, with a new grant each time. |
 | `disconnect()` | Leave for good: state `Disconnected`, failsafes stop and close. |
 | `loop()` | Run Wi-Fi, the API calls, the socket, timers and handlers. |
 | `setRelay(url)` | Where the connection travels: the hosted relay by default, or your own (`"ws://192.168.1.20:8787/v1/connect"`). |

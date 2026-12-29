@@ -410,8 +410,10 @@ void test_a_stream_key_finds_its_room() {
 
 void test_connect_checks_like_the_js_sdk() {
   Harness bad(nullptr, "nope", nullptr);
-  TEST_ASSERT_EQUAL(Result::InvalidRequest, bad.core.connect("room_1", ConnectOptions(), bad.now));
-  Harness api(nullptr, "dh_api_test", nullptr);
+  TEST_ASSERT_EQUAL(Result::InvalidKey, bad.core.connect("room_1", ConnectOptions(), bad.now));
+  TEST_ASSERT_EQUAL_STRING("invalid_key", toString(Result::InvalidKey));
+  TEST_ASSERT_FALSE(bad.take());
+  Harness api(nullptr, " dh_api_test\n", nullptr);
   TEST_ASSERT_EQUAL_MESSAGE(Result::InvalidRequest, api.core.connect("", ConnectOptions(), api.now), "an API key names a room");
   TEST_ASSERT_EQUAL_MESSAGE(Result::InvalidRequest, api.core.connect("room_1", ConnectOptions(), api.now), "and an identity");
   ConnectOptions options;

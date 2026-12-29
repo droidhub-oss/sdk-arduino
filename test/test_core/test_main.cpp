@@ -112,6 +112,9 @@ void test_auth_is_the_js_sdks_and_the_hello_carries_the_grant() {
   TEST_ASSERT_EQUAL_STRING("https://dh.test/api/v2/rooms/room_1/connect", h.requests[0].url.c_str());
   TEST_ASSERT_EQUAL_STRING("Bearer dh_sk_test", h.requests[0].authorization.c_str());
   TEST_ASSERT_EQUAL_STRING("{\"can\":[\"data.publish\"]}", h.requests[0].body.c_str());
+  // VER-2 and ERR-6: it names the SDK, and gives up after 60 s by default.
+  TEST_ASSERT_EQUAL_STRING("arduino/" DROIDHUB_VERSION, h.requests[0].sdk.c_str());
+  TEST_ASSERT_EQUAL_UINT32(60000, h.requests[0].timeoutMs);
   TEST_ASSERT_EQUAL_STRING("wss://relay.test/v1/connect", h.core.relayUrl().c_str());
   // The relay gets the grant, never the key.
   JsonDocument hello = h.last();
@@ -121,10 +124,23 @@ void test_auth_is_the_js_sdks_and_the_hello_carries_the_grant() {
   TEST_ASSERT_TRUE(h.out.back().find("dh_sk_test") == std::string::npos);
   TEST_ASSERT_EQUAL_STRING("t1", hello["grant"]["transport"]["token"]);
   TEST_ASSERT_EQUAL_STRING("room_1", hello["grant"]["room"]["id"]);
-  TEST_ASSERT_EQUAL_STRING("droidhub-arduino/" DROIDHUB_VERSION, hello["sdk"]);
+  TEST_ASSERT_EQUAL_STRING("arduino/" DROIDHUB_VERSION, hello["sdk"]);
   TEST_ASSERT_EQUAL_STRING("esp32c6", hello["board"]);
   TEST_ASSERT_EQUAL_STRING("battery", hello["rpc"][0]);
   TEST_ASSERT_EQUAL(State::Connecting, h.core.state());
+}
+
+void test_http_timeout_is_set_per_client() {
+  Harness h(nullptr, "dh_sk_test", nullptr);
+  h.core.setHttpTimeout(5000);
+  h.core.connect("room_1", ConnectOptions(), h.now);
+  TEST_ASSERT_TRUE(h.take());
+  TEST_ASSERT_EQUAL_UINT32(5000, h.requests[0].timeoutMs);
+  h.answer(0, "");
+  h.core.setHttpTimeout(0);
+  h.advance(5000);  // past the backoff after no answer
+  TEST_ASSERT_TRUE(h.take());
+  TEST_ASSERT_EQUAL_UINT32(0, h.requests[1].timeoutMs);
 }
 
 void test_ready_puts_the_connection_in_the_room() {
@@ -332,6 +348,32 @@ void test_room_events() {
   TEST_ASSERT_EQUAL(8, seen.size());
   for (size_t i = 0; i < 8; i++) TEST_ASSERT_EQUAL_STRING(expected[i], seen[i].c_str());
   TEST_ASSERT_EQUAL(1, h.core.participants().size());
+}
+
+void test_estop_at_join_emits_once() {
+  // ESTOP-3: handlers come before the join here, so a room already e-stopped says so.
+  Harness h;
+  std::vector<std::string> seen;
+  h.core.onEstop([&](const Estop& e) { seen.push_back(e.active ? "estop:" + e.reason : "estop:clear"); });
+  h.ready("[\"data.publish\"]", R"({"at":"t","reason":"drill"})");
+  TEST_ASSERT_EQUAL(1, seen.size());
+  TEST_ASSERT_EQUAL_STRING("estop:drill", seen[0].c_str());
+  TEST_ASSERT_TRUE(h.core.estop().active);
+}
+
+void test_an_estop_it_cant_read_fails_safe() {
+  // ESTOP-4: an e-stop that's neither null nor an object can't say the room is clear.
+  Harness h;
+  h.ready("[\"data.publish\"]", "true");
+  TEST_ASSERT_TRUE(h.core.estop().active);
+  TEST_ASSERT_TRUE(h.core.estop().reason.find("update") != std::string::npos);
+  TEST_ASSERT_EQUAL(Result::Estopped, h.core.data.send("telemetry", "{}"));
+  h.feed(R"({"t":"estop","estop":null})");
+  TEST_ASSERT_FALSE(h.core.estop().active);
+  h.feed(R"({"t":"estop","estop":"latched"})");
+  TEST_ASSERT_TRUE(h.core.estop().active);
+  h.feed(R"({"t":"estop","estop":{"at":"t","reason":"drill"}})");
+  TEST_ASSERT_EQUAL_STRING("drill", h.core.estop().reason.c_str());
 }
 
 void test_errors_set_the_retry_and_backoff_grows_then_resets() {
@@ -643,6 +685,7 @@ int main() {
   RUN_TEST(test_connect_checks_like_the_js_sdk);
   RUN_TEST(test_api_refusals_wait_as_long_as_they_deserve);
   RUN_TEST(test_every_connection_gets_a_new_grant);
+  RUN_TEST(test_http_timeout_is_set_per_client);
   RUN_TEST(test_ready_puts_the_connection_in_the_room);
   RUN_TEST(test_data_reaches_topic_and_star_handlers);
   RUN_TEST(test_reserved_topics_reach_only_their_own_handler);
@@ -652,6 +695,8 @@ int main() {
   RUN_TEST(test_rpc_request_is_answered);
   RUN_TEST(test_rpc_call_result_timeout_and_link_drop);
   RUN_TEST(test_room_events);
+  RUN_TEST(test_estop_at_join_emits_once);
+  RUN_TEST(test_an_estop_it_cant_read_fails_safe);
   RUN_TEST(test_errors_set_the_retry_and_backoff_grows_then_resets);
   RUN_TEST(test_link_drop_and_end);
   RUN_TEST(test_base64_round_trip);

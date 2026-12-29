@@ -100,6 +100,10 @@ struct HttpRequest {
   std::string authorization;
   /** JSON, or empty for none. */
   std::string body;
+  /** The DroidHub-SDK header every API request sends: "arduino/<version>". */
+  std::string sdk;
+  /** Give up on the request after this long without an answer. 0: no limit (or the platform's longest). */
+  uint32_t timeoutMs = 60000;
 };
 
 struct SendOptions {

@@ -44,6 +44,25 @@ int b64Value(char c) {
   return -1;
 }
 
+/**
+ * The room's e-stop from a relay frame: null when clear, an object when
+ * latched. Anything else can't say whether the room is e-stopped, so it counts
+ * as e-stopped (fail safe, ESTOP-4). The relay reads the room's state, its
+ * version included, and sends what its SDK made of it.
+ */
+Estop estopFrom(JsonVariantConst e) {
+  Estop estop;
+  if (e.isNull()) return estop;
+  estop.active = true;
+  if (!e.is<JsonObjectConst>()) {
+    estop.reason = "This SDK can't read the room's safety state: update it.";
+    return estop;
+  }
+  estop.at = e["at"] | "";
+  estop.reason = e["reason"] | "";
+  return estop;
+}
+
 }  // namespace
 
 std::string base64Encode(const uint8_t* data, size_t length) {
@@ -196,6 +215,8 @@ bool Core::takeHttpRequest(HttpRequest& out) {
   if (phase_ != Phase::NeedWhoami && phase_ != Phase::NeedGrant) return false;
   out = HttpRequest();
   out.authorization = "Bearer " + key_;
+  out.sdk = DROIDHUB_SDK;
+  out.timeoutMs = httpTimeoutMs_;
   if (phase_ == Phase::NeedWhoami) {
     // The key's own room, as `dh.whoami()` tells a stream key.
     out.method = "GET";
@@ -283,7 +304,7 @@ void Core::opened(uint32_t now) {
   JsonDocument hello;
   hello["t"] = "hello";
   hello["v"] = 1;
-  hello["sdk"] = "droidhub-arduino/" DROIDHUB_VERSION;
+  hello["sdk"] = DROIDHUB_SDK;
   if (!board_.empty()) hello["board"] = board_;
   if (!methods_.empty()) {
     JsonArray rpc = hello["rpc"].to<JsonArray>();
@@ -398,13 +419,7 @@ void Core::onFrame(JsonDocument& doc, uint32_t now) {
     return;
   }
   if (std::strcmp(t, "estop") == 0) {
-    JsonObjectConst e = frame["estop"];
-    Estop estop;
-    if (!e.isNull()) {
-      estop.active = true;
-      estop.at = e["at"] | "";
-      estop.reason = e["reason"] | "";
-    }
+    Estop estop = estopFrom(frame["estop"]);
     if (estop.active == estop_.active && estop.at == estop_.at && estop.reason == estop_.reason) return;
     estop_ = estop;
     for (auto& f : failsafes_) f.estop(estop.active);
@@ -447,13 +462,7 @@ void Core::onReady(JsonObjectConst frame, uint32_t now) {
   roomId_ = frame["room"] | "";
   identity_ = frame["identity"] | "";
   can_ = stringsFrom(frame["can"]);
-  JsonObjectConst e = frame["estop"];
-  Estop estop;
-  if (!e.isNull()) {
-    estop.active = true;
-    estop.at = e["at"] | "";
-    estop.reason = e["reason"] | "";
-  }
+  Estop estop = estopFrom(frame["estop"]);
   const bool estopChanged = estop.active != estop_.active || estop.at != estop_.at;
   estop_ = estop;
   participants_.clear();

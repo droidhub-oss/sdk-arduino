@@ -18,6 +18,9 @@
 #define DROIDHUB_VERSION "0.1.0"
 #endif
 
+/** What every API request sends as DroidHub-SDK, and the relay hello as sdk. */
+#define DROIDHUB_SDK "arduino/" DROIDHUB_VERSION
+
 namespace droidhub {
 
 class Core {
@@ -135,6 +138,9 @@ class Core {
   bool wantsSocket() const { return phase_ == Phase::Socket; }
   const std::string& relayUrl() const { return relayUrl_; }
   void setRelayUrl(const std::string& url) { relayUrl_ = url; }
+  /** How long an API request may go without an answer, in ms (default 60000; 0: no limit). */
+  void setHttpTimeout(uint32_t ms) { httpTimeoutMs_ = ms; }
+  uint32_t httpTimeout() const { return httpTimeoutMs_; }
   void setWriter(FrameWriter writer) { writer_ = std::move(writer); }
   /** The socket opened: send the hello with the grant. */
   void opened(uint32_t now);
@@ -179,6 +185,7 @@ class Core {
   std::string baseUrl_;
   std::string relayUrl_;
   std::string board_;
+  uint32_t httpTimeoutMs_ = 60000;
   std::string roomId_;
   ConnectOptions options_;
   Phase phase_ = Phase::Idle;

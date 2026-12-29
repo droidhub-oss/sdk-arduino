@@ -36,6 +36,8 @@ enum class Result : uint8_t {
   InvalidRequest,
   /** Over 15 KiB. */
   TooLarge,
+  /** The key isn't a DroidHub key: it starts with neither dh_api_ nor dh_sk_. */
+  InvalidKey,
 };
 
 const char* toString(State state);

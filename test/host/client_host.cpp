@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
     say("battery asked by " + req.from());
   });
   dh.rpc.handle("fail", [](RpcRequest& req) { req.fail("busy", "Calibrating."); });
-  dh.onPaused([](const PauseState& p) { say(p ? "paused " + p.reason : std::string("resumed")); });
+  dh.onPaused([](const PauseState& p) { say(p ? "paused " + p.reason : std::string("room resumed")); });
   dh.onCapabilities([](const std::vector<std::string>& can) {
     std::string s;
     for (auto& c : can) s += (s.empty() ? "" : ",") + c;

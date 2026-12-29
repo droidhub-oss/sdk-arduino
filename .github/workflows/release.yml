@@ -35,7 +35,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install platformio
-      - run: pio test -e native
+      - run: pio test
       - name: Publish to the PlatformIO registry
         env:
           PLATFORMIO_AUTH_TOKEN: ${{ secrets.PLATFORMIO_AUTH_TOKEN }}

@@ -17,8 +17,16 @@ std::string grantJson(const char* token = "t1") {
          R"("},"room":{"id":"room_1"},"identity":"rover-1","can":["data.publish"],"video":null,"expiresAt":"2099-01-01T00:00:00Z"})";
 }
 
+/** The core, on a board with this much memory free. */
+struct TestCore : Core {
+  size_t memory = SIZE_MAX;
+
+ protected:
+  bool fits(size_t bytes) const override { return bytes <= memory; }
+};
+
 struct Harness {
-  Core core;
+  TestCore core;
   std::vector<std::string> out;
   std::vector<HttpRequest> requests;
   uint32_t now = 1000;
@@ -53,6 +61,13 @@ struct Harness {
     core.opened(now);
   }
   void feed(const std::string& frame) { core.received(frame.data(), frame.size(), now); }
+  /** A message in parts, as the relay sends one over 15 KiB. */
+  void feedParts(const std::string& frame, size_t part = 4096) {
+    for (size_t at = 0; at < frame.size(); at += part) {
+      const std::string piece = frame.substr(at, part);
+      core.receivedPart(piece.data(), piece.size(), at == 0, at + part >= frame.size(), now);
+    }
+  }
   void ready(const char* can = "[\"data.publish\"]", const char* estop = "null") {
     open();
     feed(std::string("{\"t\":\"ready\",\"room\":\"room_1\",\"identity\":\"rover-1\",\"can\":") + can + ",\"estop\":" + estop +
@@ -513,6 +528,274 @@ void test_every_connection_gets_a_new_grant() {
   TEST_ASSERT_EQUAL_STRING("t2", h.last()["grant"]["transport"]["token"]);
 }
 
+void test_removed_ends_the_connection() {
+  // LINK-3: whoever removed it decides whether it comes back, not the board.
+  Harness h;
+  h.ready();
+  Watch w(h.core);
+  std::vector<std::string> errors;
+  h.core.onError([&](const char* c, const char*, uint32_t retry) { errors.push_back(std::string(c) + ":" + std::to_string(retry)); });
+  h.feed(R"({"t":"error","code":"removed","message":"The connection was removed from the room.","retry":30})");
+  h.core.closed(h.now);
+  TEST_ASSERT_EQUAL(1, errors.size());
+  TEST_ASSERT_EQUAL_STRING("removed:0", errors[0].c_str());
+  TEST_ASSERT_EQUAL(State::Disconnected, h.core.state());
+  TEST_ASSERT_EQUAL_STRING("stop:disconnected", w.joined().c_str());
+  h.advance(60 * 60 * 1000);
+  TEST_ASSERT_FALSE_MESSAGE(h.take(), "no rejoin, ever");
+  // The app can still ask for it.
+  TEST_ASSERT_EQUAL(Result::Ok, h.core.connect("room_1", ConnectOptions(), h.now));
+  // With its failsafe made again after connect(): one made after the end but before connect() is closed.
+  std::vector<std::string> stops;
+  Failsafe& f = h.core.failsafe();
+  f.onStop([&](FailsafeReason r) { stops.push_back(toString(r)); });
+  h.ready();
+  h.advance(1);
+  TEST_ASSERT_EQUAL(State::Connected, h.core.state());
+  h.input();
+  TEST_ASSERT_TRUE(f.active());
+  h.advance(501);
+  TEST_ASSERT_EQUAL(2, stops.size());
+  TEST_ASSERT_EQUAL_STRING("timeout", stops[1].c_str());
+  h.core.disconnect(h.now);
+  TEST_ASSERT_TRUE(h.core.failsafe().closed());
+}
+
+/** What the relay reads out of a data frame. */
+std::string payloadOf(const std::string& frame) {
+  JsonDocument doc;
+  TEST_ASSERT_FALSE(deserializeJson(doc, frame));
+  if (doc["text"].is<const char*>()) return doc["text"].as<std::string>();
+  std::string out;
+  TEST_ASSERT_TRUE(base64Decode(doc["b64"] | "!", out));
+  return out;
+}
+
+/** Every byte value, over and over. */
+std::string allBytes(size_t length) {
+  std::string all(length, 0);
+  for (size_t i = 0; i < length; i++) all[i] = static_cast<char>(i * 31);
+  return all;
+}
+
+void test_a_message_in_parts_arrives_whole() {
+  Harness h;
+  h.ready();
+  std::vector<Message> got;
+  h.core.data.on("*", [&](const Message& m) { got.push_back(m); });
+  const std::string bytes = allBytes(15 * 1024);
+  const std::string b64 = base64Encode(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+  const std::string text(15 * 1024, 'a');
+  h.feedParts(R"({"t":"data","topic":"blob","from":"pilot","b64":")" + b64 + "\"}");
+  h.feedParts(R"({"t":"data","topic":"text","from":"pilot","text":")" + text + "\"}");
+  h.feedParts(R"({"t":"data","topic":"tiny","from":null,"text":"hi"})", 1);
+  TEST_ASSERT_EQUAL(3, got.size());
+  TEST_ASSERT_TRUE(got[0].payload == bytes);
+  TEST_ASSERT_EQUAL_STRING("pilot", got[0].from.c_str());
+  TEST_ASSERT_TRUE(got[1].payload == text);
+  TEST_ASSERT_EQUAL_STRING("hi", got[2].text());
+  // Whatever the parts cut through, and whatever looks like the payload.
+  for (size_t part : {1, 2, 3, 7, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50}) {
+    const std::string some = bytes.substr(0, 100 + part);
+    h.feedParts(R"({"t":"data","topic":"\"b64\":\"","from":"pilot","b64":")" + base64Encode(reinterpret_cast<const uint8_t*>(some.data()), some.size()) + "\"}", part);
+    TEST_ASSERT_TRUE(got.back().payload == some);
+    TEST_ASSERT_EQUAL_STRING("\"b64\":\"", got.back().topic.c_str());
+  }
+  h.feedParts(R"({"t":"data","topic":"empty","from":"pilot","b64":""})", 4096);
+  TEST_ASSERT_EQUAL_STRING("empty", got.back().topic.c_str());
+  TEST_ASSERT_EQUAL(0, got.back().length());
+  got.resize(3);
+  for (const char* bad : {R"({"t":"data","topic":"x","from":"pilot","b64":"AA*A"})", R"({"t":"data","topic":"x","from":"pilot","b64":"AAAA)", R"({"t":"data","topic":"x","from":"pilot"})"}) h.feedParts(bad, 45);
+  TEST_ASSERT_EQUAL(3, got.size());
+  // Only a data message's own field is lifted out, not one like it in an RPC payload.
+  std::string payload;
+  h.core.rpc.handle("store", [&](RpcRequest& req) { payload = req.payload()["b64"] | ""; });
+  h.feedParts(R"({"t":"request","id":"r","method":"store","from":"pilot","payload":{"b64":"QUJD"}})", 20);
+  TEST_ASSERT_EQUAL_STRING("QUJD", payload.c_str());
+  // The rest of a message that isn't text, or that a drop cut short, isn't a message.
+  h.core.receivedPart("{\"t\":", 5, false, false, h.now);
+  h.core.receivedPart("1}", 2, false, true, h.now);
+  h.core.receivedPart("{\"t\":\"data\",", 12, true, false, h.now);
+  h.core.closed(h.now);
+  h.rejoin();
+  h.feed(R"({"t":"data","topic":"after","from":"pilot","text":"1"})");
+  TEST_ASSERT_EQUAL(4, got.size());
+  TEST_ASSERT_EQUAL_STRING("after", got[3].topic.c_str());
+}
+
+void test_bytes_that_look_like_text_keep_their_zeros() {
+  Harness h;
+  h.ready();
+  std::string got;
+  h.core.data.on("raw", [&](const Message& m) { got = m.payload; });
+  h.feed(R"({"t":"data","topic":"raw","from":"pilot","text":"\u0000\u0001A\u0000"})");
+  TEST_ASSERT_EQUAL(4, got.size());
+  TEST_ASSERT_TRUE(got == std::string("\0\x01" "A\0", 4));
+}
+
+void test_a_message_that_doesnt_fit_is_skipped_and_reported() {
+  Harness h;
+  h.ready();
+  int count = 0;
+  std::vector<std::string> errors;
+  h.core.data.on("*", [&](const Message&) { count++; });
+  h.core.onError([&](const char* c, const char* m, uint32_t retry) { errors.push_back(std::string(c) + ":" + std::to_string(retry) + ":" + m); });
+  const std::string big = R"({"t":"data","topic":"blob","from":"pilot","text":")" + std::string(15 * 1024, 'a') + "\"}";
+  h.core.memory = 2000;  // not even a part
+  h.feedParts(big);
+  h.core.memory = 5000;  // the parts, not the message
+  h.feedParts(big);
+  const std::string bytes = R"({"t":"data","topic":"blob","from":"pilot","b64":")" + base64Encode(std::vector<uint8_t>(15 * 1024).data(), 15 * 1024) + "\"}";
+  h.feedParts(bytes);
+  TEST_ASSERT_EQUAL(3, errors.size());
+  errors.pop_back();
+  h.feed(R"({"t":"data","topic":"blob","from":"pilot","text":")" + std::string(8 * 1024, 'a') + "\"}");
+  TEST_ASSERT_EQUAL(0, count);
+  TEST_ASSERT_EQUAL(3, errors.size());
+  const std::string expected = "out_of_memory:0:A message of " + std::to_string(big.size()) + " bytes didn't fit in this board's free memory.";
+  TEST_ASSERT_EQUAL_STRING(expected.c_str(), errors[0].c_str());
+  TEST_ASSERT_EQUAL_STRING(expected.c_str(), errors[1].c_str());
+  TEST_ASSERT_EQUAL_MESSAGE(State::Connected, h.core.state(), "it doesn't cost the connection");
+  h.input();
+  TEST_ASSERT_EQUAL_MESSAGE(1, count, "and the next message arrives");
+  // Sending what there's no memory for is a result, not a reset.
+  TEST_ASSERT_EQUAL(Result::TooLarge, h.core.data.send("t", std::string(8 * 1024, 'a')));
+  TEST_ASSERT_EQUAL(Result::Ok, h.core.data.send("t", "small"));
+}
+
+void test_a_room_that_doesnt_fit_is_tried_again_later() {
+  Harness h;
+  h.open();
+  std::vector<std::string> errors;
+  h.core.onError([&](const char* c, const char*, uint32_t retry) { errors.push_back(std::string(c) + ":" + std::to_string(retry)); });
+  std::string crowd = R"({"t":"ready","room":"room_1","identity":"rover-1","can":["data.publish"],"estop":null,"participants":[)";
+  for (int i = 0; i < 250; i++) crowd += (i ? "," : "") + (R"({"identity":"guest_)" + std::to_string(i)) + R"(","name":null,"can":["data.publish"],"video":null})";
+  crowd += "]}";
+  for (size_t memory : {size_t(2000), size_t(20000)}) {
+    h.core.memory = memory;
+    h.feedParts(crowd);
+    TEST_ASSERT_EQUAL_STRING("out_of_memory:60", errors.back().c_str());
+    TEST_ASSERT_FALSE_MESSAGE(h.core.wantsSocket(), "the socket is let go");
+    TEST_ASSERT_NOT_EQUAL(State::Connected, h.core.state());
+    h.core.closed(h.now);
+    h.advance(59000);
+    TEST_ASSERT_FALSE(h.take());
+    h.advance(1000);
+    h.open();
+  }
+  h.core.memory = 100000;
+  h.feedParts(crowd);
+  TEST_ASSERT_EQUAL(State::Connected, h.core.state());
+  TEST_ASSERT_EQUAL(250, h.core.participants().size());
+  TEST_ASSERT_EQUAL(2, errors.size());
+}
+
+void test_every_payload_up_to_15_kib_is_sent() {
+  // DATA-3: 15 KiB whatever its bytes are, then payload_too_large.
+  Harness h;
+  h.ready();
+  const size_t max = 15 * 1024;
+  const std::string all = allBytes(max);
+  const uint8_t* bytes = reinterpret_cast<const uint8_t*>(all.data());
+  TEST_ASSERT_EQUAL(Result::Ok, h.core.data.send("blob", bytes, max));
+  TEST_ASSERT_TRUE(payloadOf(h.out.back()) == all);
+  TEST_ASSERT_EQUAL(Result::Ok, h.core.data.send("blob", bytes, 12262));
+  TEST_ASSERT_EQUAL(Result::TooLarge, h.core.data.send("blob", std::vector<uint8_t>(max + 1).data(), max + 1));
+  for (char c : {'a', '"', '\\', '\n', '\x01', '\0'}) {
+    std::string text(max, c);
+    TEST_ASSERT_EQUAL(Result::Ok, h.core.data.send("t", text));
+    TEST_ASSERT_TRUE_MESSAGE(payloadOf(h.out.back()) == text, "arrives as sent");
+    TEST_ASSERT_LESS_THAN_MESSAGE(22 * 1024, h.out.back().size(), "in the shorter encoding");
+    TEST_ASSERT_EQUAL(Result::TooLarge, h.core.data.send("t", text + c));
+  }
+  JsonDocument doc;
+  for (int i = 0; i < 1400; i++) doc[std::to_string(i)] = i;
+  TEST_ASSERT_GREATER_THAN(14 * 1024, measureJson(doc));
+  TEST_ASSERT_EQUAL(Result::Ok, h.core.data.send("json", doc));
+  // Escapes the way JSON wants them, NUL and controls included.
+  const std::string odd("q\"b\\n\nt\tc\x01z\0e\xc3\xa9", 16);
+  TEST_ASSERT_EQUAL(Result::Ok, h.core.data.send("odd", odd));
+  TEST_ASSERT_TRUE(payloadOf(h.out.back()) == odd);
+  // Text that isn't UTF-8 (a noisy serial line) can't travel as text: the relay would close the socket.
+  for (const char* bad : {"\xff", "a\xc3", "\xc0\x80", "\xed\xa0\x80", "\xe9t\xe9", "\xf4\x90\x80\x80", "\x80"}) {
+    TEST_ASSERT_EQUAL(Result::Ok, h.core.data.send("nmea", bad));
+    TEST_ASSERT_TRUE_MESSAGE(h.last()["text"].isNull(), bad);
+    TEST_ASSERT_TRUE(payloadOf(h.out.back()) == bad);
+  }
+  for (const char* good : {"", "e\xcc\x81", "\xc3\xa9", "\xe2\x82\xac", "\xed\x9f\xbf", "\xf0\x9f\x91\x8d", "\xf4\x8f\xbf\xbf"}) {
+    TEST_ASSERT_EQUAL(Result::Ok, h.core.data.send("t", good));
+    TEST_ASSERT_EQUAL_STRING(good, h.last()["text"].as<const char*>());
+  }
+  TEST_ASSERT_EQUAL(Result::InvalidRequest, h.core.data.send("t\xff", "x"));
+  // More names than a frame holds isn't a lost connection either.
+  SendOptions many;
+  many.to.assign(400, std::string(100, 'n'));
+  TEST_ASSERT_EQUAL(Result::TooLarge, h.core.data.send("t", "x", many));
+}
+
+void test_rpc_call_fails_at_once_while_estopped() {
+  Harness h;
+  h.ready();
+  h.feed(R"({"t":"estop","estop":{"at":"t","reason":"drill"}})");
+  const size_t before = h.out.size();
+  int done = 0;
+  TEST_ASSERT_EQUAL(Result::Estopped, h.core.rpc.call("pilot", "ack", [&](const RpcResult&) { done++; }));
+  TEST_ASSERT_EQUAL_MESSAGE(before, h.out.size(), "nothing is sent");
+  h.advance(60000);
+  TEST_ASSERT_EQUAL_MESSAGE(0, done, "a call that didn't start has no result");
+  h.feed(R"({"t":"estop","estop":null})");
+  TEST_ASSERT_EQUAL(Result::Ok, h.core.rpc.call("pilot", "ack", [&](const RpcResult&) { done++; }));
+}
+
+void test_rpc_that_cant_be_sent_says_so() {
+  Harness h;
+  h.core.rpc.handle("dump", [](RpcRequest& req) { req.reply().set(std::string(20 * 1024, 'x')); });
+  h.ready();
+  JsonDocument big;
+  big["x"] = std::string(20 * 1024, 'x');
+  TEST_ASSERT_EQUAL(Result::TooLarge, h.core.rpc.call("pilot", "ack", big, [](const RpcResult&) {}));
+  TEST_ASSERT_EQUAL(Result::InvalidRequest, h.core.rpc.call("\xff", "ack", [](const RpcResult&) {}));
+  // RPC-2: an answer that can't be sent is rpc_error, not silence until the caller times out.
+  h.feed(R"({"t":"request","id":"r1","method":"dump","from":"pilot"})");
+  JsonDocument a = h.last();
+  TEST_ASSERT_EQUAL_STRING("r1", a["id"]);
+  TEST_ASSERT_FALSE(a["ok"].as<bool>());
+  TEST_ASSERT_EQUAL_STRING("rpc_error", a["error"]["code"]);
+  h.core.rpc.handle("noise", [](RpcRequest& req) { req.reply()["line"] = "\xff"; });
+  h.feed(R"({"t":"request","id":"r2","method":"noise","from":"pilot"})");
+  TEST_ASSERT_EQUAL_STRING("rpc_error", h.last()["error"]["code"]);
+}
+
+void test_reply_twice_keeps_the_first() {
+  Harness h;
+  h.core.rpc.handle("two", [](RpcRequest& req) {
+    req.reply()["volts"] = 11.5;
+    req.reply()["amps"] = 2;
+    req.reply()["volts"] = 12;
+  });
+  h.core.rpc.handle("nested", [](RpcRequest& req) {
+    JsonVariant r = req.reply();
+    r["a"]["b"] = 1;
+    req.reply()["a"]["c"] = 2;
+    r["d"] = 3;
+  });
+  h.core.rpc.handle("value", [](RpcRequest& req) { req.reply().set(5); });
+  h.core.rpc.handle("late", [](RpcRequest& req) {
+    req.reply()["x"] = 1;
+    req.fail("busy", "Calibrating.");
+  });
+  h.ready();
+  const char* expected[][2] = {{"two", R"({"volts":12,"amps":2})"}, {"nested", R"({"a":{"b":1,"c":2},"d":3})"}, {"value", "5"}};
+  for (auto& e : expected) {
+    h.feed(std::string(R"({"t":"request","id":"r","from":"pilot","method":")") + e[0] + "\"}");
+    std::string payload;
+    serializeJson(h.last()["payload"], payload);
+    TEST_ASSERT_EQUAL_STRING(e[1], payload.c_str());
+  }
+  h.feed(R"({"t":"request","id":"r","from":"pilot","method":"late"})");
+  TEST_ASSERT_EQUAL_STRING("busy", h.last()["error"]["code"]);
+}
+
 void test_base64_round_trip() {
   const uint8_t all[] = {0, 1, 2, 250, 251, 252, 253, 254, 255, 'a'};
   for (size_t n = 0; n <= sizeof(all); n++) {
@@ -699,6 +982,15 @@ int main() {
   RUN_TEST(test_an_estop_it_cant_read_fails_safe);
   RUN_TEST(test_errors_set_the_retry_and_backoff_grows_then_resets);
   RUN_TEST(test_link_drop_and_end);
+  RUN_TEST(test_removed_ends_the_connection);
+  RUN_TEST(test_a_message_in_parts_arrives_whole);
+  RUN_TEST(test_bytes_that_look_like_text_keep_their_zeros);
+  RUN_TEST(test_a_message_that_doesnt_fit_is_skipped_and_reported);
+  RUN_TEST(test_a_room_that_doesnt_fit_is_tried_again_later);
+  RUN_TEST(test_every_payload_up_to_15_kib_is_sent);
+  RUN_TEST(test_rpc_call_fails_at_once_while_estopped);
+  RUN_TEST(test_rpc_that_cant_be_sent_says_so);
+  RUN_TEST(test_reply_twice_keeps_the_first);
   RUN_TEST(test_base64_round_trip);
   RUN_TEST(test_failsafe_timeout_and_resume);
   RUN_TEST(test_failsafe_topics);

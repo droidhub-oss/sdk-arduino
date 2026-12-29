@@ -1,6 +1,7 @@
 #include "Core.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -9,7 +10,16 @@ namespace droidhub {
 namespace {
 
 constexpr size_t kMaxPayload = 15 * 1024;
+/** RPC and control frames. */
 constexpr size_t kMaxFrame = 16 * 1024;
+/** A data frame: 15 KiB of bytes is 20 KiB in base64, plus the topic and the recipients. */
+constexpr size_t kMaxDataFrame = 32 * 1024;
+/** Frames this small are sent and handled without checking for memory first. */
+constexpr size_t kSmall = 4 * 1024;
+/** What has to stay free around a large message, for the network stack and the sketch. */
+constexpr size_t kHeadroom = 8 * 1024;
+/** What one participant takes in memory. */
+constexpr size_t kParticipantBytes = 200;
 constexpr uint32_t kMaxBackoffMs = 60000;
 /** A call's local deadline past its own timeout: the relay answers first unless the link died. */
 constexpr uint32_t kCallGraceMs = 3000;
@@ -35,6 +45,110 @@ bool validTopic(const char* topic) {
 
 const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+void appendBase64(std::string& out, const uint8_t* data, size_t length) {
+  for (size_t i = 0; i < length; i += 3) {
+    uint32_t n = static_cast<uint32_t>(data[i]) << 16;
+    if (i + 1 < length) n |= static_cast<uint32_t>(data[i + 1]) << 8;
+    if (i + 2 < length) n |= data[i + 2];
+    out += kB64[(n >> 18) & 63];
+    out += kB64[(n >> 12) & 63];
+    out += i + 1 < length ? kB64[(n >> 6) & 63] : '=';
+    out += i + 2 < length ? kB64[n & 63] : '=';
+  }
+}
+
+/** Whether these bytes are UTF-8. A text frame that isn't costs the connection: the relay's end must close it (RFC 6455). */
+bool isUtf8(const uint8_t* s, size_t length) {
+  for (size_t i = 0; i < length;) {
+    const uint8_t c = s[i++];
+    if (c < 0x80) continue;
+    const int more = c >= 0xC2 && c <= 0xDF ? 1 : (c & 0xF0) == 0xE0 ? 2 : c >= 0xF0 && c <= 0xF4 ? 3 : 0;
+    if (!more || length - i < static_cast<size_t>(more)) return false;
+    // Not a longer form than needed, half a surrogate pair, or past U+10FFFF.
+    if ((c == 0xE0 && s[i] < 0xA0) || (c == 0xED && s[i] > 0x9F) || (c == 0xF0 && s[i] < 0x90) || (c == 0xF4 && s[i] > 0x8F)) return false;
+    for (int n = 0; n < more; n++) {
+      if ((s[i++] & 0xC0) != 0x80) return false;
+    }
+  }
+  return true;
+}
+
+bool isUtf8(const std::string& s) { return isUtf8(reinterpret_cast<const uint8_t*>(s.data()), s.size()); }
+
+/** The letter after the backslash for a JSON escape; 0 for a byte that needs none; 'u' for \u00XX. */
+char jsonEscape(uint8_t c) {
+  switch (c) {
+    case '"':
+    case '\\':
+      return static_cast<char>(c);
+    case '\b':
+      return 'b';
+    case '\f':
+      return 'f';
+    case '\n':
+      return 'n';
+    case '\r':
+      return 'r';
+    case '\t':
+      return 't';
+    default:
+      return c < 0x20 ? 'u' : 0;
+  }
+}
+
+size_t escapedSize(const uint8_t* text, size_t length) {
+  size_t size = length;
+  for (size_t i = 0; i < length; i++) {
+    const char e = jsonEscape(text[i]);
+    if (e) size += e == 'u' ? 5 : 1;
+  }
+  return size;
+}
+
+void appendEscaped(std::string& out, const uint8_t* text, size_t length) {
+  static const char hex[] = "0123456789abcdef";
+  for (size_t i = 0; i < length; i++) {
+    const char e = jsonEscape(text[i]);
+    if (e) out += '\\';
+    if (e == 'u') {
+      out += "u00";
+      out += hex[text[i] >> 4];
+      out += hex[text[i] & 15];
+    } else {
+      out += e ? e : static_cast<char>(text[i]);
+    }
+  }
+}
+
+/**
+ * What ArduinoJson reads: a text, or a message in parts, each freed once it's
+ * read. One type for both, because each type puts another parser in flash.
+ */
+struct JsonSource {
+  const char* at;
+  const char* end;
+  std::list<std::string>* parts;
+
+  int read() {
+    if (at == end) {
+      if (!parts) return -1;
+      if (at) parts->pop_front();
+      if (parts->empty()) {
+        *this = {nullptr, nullptr, nullptr};
+        return -1;
+      }
+      at = parts->front().data();
+      end = at + parts->front().size();
+    }
+    return static_cast<uint8_t>(*at++);
+  }
+  size_t readBytes(char* buffer, size_t length) {
+    size_t n = 0;
+    for (int c; n < length && (c = read()) >= 0; n++) buffer[n] = static_cast<char>(c);
+    return n;
+  }
+};
+
 int b64Value(char c) {
   if (c >= 'A' && c <= 'Z') return c - 'A';
   if (c >= 'a' && c <= 'z') return c - 'a' + 26;
@@ -42,6 +156,41 @@ int b64Value(char c) {
   if (c == '+' || c == '-') return 62;
   if (c == '/' || c == '_') return 63;
   return -1;
+}
+
+/** Base64, a piece at a time. */
+struct Base64Decoder {
+  uint32_t buffer = 0;
+  int bits = 0;
+  bool ended = false;
+
+  bool add(const char* text, size_t length, std::string& out) {
+    for (size_t i = 0; i < length && !ended; i++) {
+      const char c = text[i];
+      if (c == '\n' || c == '\r' || c == ' ') continue;
+      const int v = b64Value(c);
+      if (c == '=') ended = true;
+      else if (v < 0) return false;
+      if (ended) break;
+      buffer = (buffer << 6) | static_cast<uint32_t>(v);
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out += static_cast<char>((buffer >> bits) & 0xFF);
+      }
+    }
+    return true;
+  }
+};
+
+DeserializationError parse(JsonDocument& doc, const char* text, size_t length) {
+  JsonSource source{text, text + length, nullptr};
+  return deserializeJson(doc, source);
+}
+
+DeserializationError parse(JsonDocument& doc, std::list<std::string>& parts) {
+  JsonSource source{nullptr, nullptr, &parts};
+  return deserializeJson(doc, source);
 }
 
 /**
@@ -65,38 +214,27 @@ Estop estopFrom(JsonVariantConst e) {
 
 }  // namespace
 
+DeserializationError Message::json(JsonDocument& doc) const { return parse(doc, payload.data(), payload.size()); }
+
+std::string trimKey(const std::string& key) {
+  const size_t first = key.find_first_not_of(" \t\r\n");
+  return first == std::string::npos ? std::string() : key.substr(first, key.find_last_not_of(" \t\r\n") - first + 1);
+}
+
+bool isKey(const std::string& key) { return key.rfind("dh_api_", 0) == 0 || key.rfind("dh_sk_", 0) == 0; }
+
 std::string base64Encode(const uint8_t* data, size_t length) {
   std::string out;
   out.reserve((length + 2) / 3 * 4);
-  for (size_t i = 0; i < length; i += 3) {
-    uint32_t n = static_cast<uint32_t>(data[i]) << 16;
-    if (i + 1 < length) n |= static_cast<uint32_t>(data[i + 1]) << 8;
-    if (i + 2 < length) n |= data[i + 2];
-    out += kB64[(n >> 18) & 63];
-    out += kB64[(n >> 12) & 63];
-    out += i + 1 < length ? kB64[(n >> 6) & 63] : '=';
-    out += i + 2 < length ? kB64[n & 63] : '=';
-  }
+  appendBase64(out, data, length);
   return out;
 }
 
 bool base64Decode(const char* text, std::string& out) {
+  const size_t length = std::strlen(text);
   out.clear();
-  uint32_t buffer = 0;
-  int bits = 0;
-  for (const char* p = text; *p; p++) {
-    if (*p == '=') break;
-    if (*p == '\n' || *p == '\r' || *p == ' ') continue;
-    int v = b64Value(*p);
-    if (v < 0) return false;
-    buffer = (buffer << 6) | static_cast<uint32_t>(v);
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      out += static_cast<char>((buffer >> bits) & 0xFF);
-    }
-  }
-  return true;
+  out.reserve(length / 4 * 3 + 3);
+  return Base64Decoder().add(text, length, out);
 }
 
 const char* toString(State state) {
@@ -141,9 +279,7 @@ bool Core::can(const char* capability) const {
 
 void Core::configure(const std::string& key, const std::string& baseUrl, const std::string& relayUrl,
                      const std::string& board) {
-  // A key pasted from the console often brings a space or a newline with it.
-  const size_t first = key.find_first_not_of(" \t\r\n");
-  key_ = first == std::string::npos ? std::string() : key.substr(first, key.find_last_not_of(" \t\r\n") - first + 1);
+  key_ = trimKey(key);
   baseUrl_ = baseUrl;
   while (!baseUrl_.empty() && baseUrl_.back() == '/') baseUrl_.pop_back();
   relayUrl_ = relayUrl;
@@ -156,19 +292,30 @@ void Core::setState(State state) {
   for (auto& handler : stateHandlers_) handler(state);
 }
 
-bool Core::write(const JsonDocument& doc) {
-  if (!writer_) return false;
+bool Core::fits(size_t bytes) const {
+  // volatile, or the compiler may drop the allocation and answer yes.
+  void* volatile probe = std::malloc(bytes + kHeadroom);
+  if (!probe) return false;
+  std::free(probe);
+  return true;
+}
+
+Result Core::write(const JsonDocument& doc) {
+  if (!writer_) return Result::NotConnected;
+  const size_t size = measureJson(doc);
+  if (size > kMaxFrame || (size > kSmall && !fits(size))) return Result::TooLarge;
   std::string frame;
+  frame.reserve(size);
   serializeJson(doc, frame);
-  if (frame.size() > kMaxFrame) return false;
-  return writer_(frame);
+  if (!isUtf8(frame)) return Result::InvalidRequest;
+  return writer_(frame) ? Result::Ok : Result::NotConnected;
 }
 
 // ------------------------------------------------------------------ lifecycle
 
 Result Core::connect(const std::string& roomId, const ConnectOptions& options, uint32_t now) {
   now_ = now;
-  if (key_.rfind("dh_api_", 0) != 0 && key_.rfind("dh_sk_", 0) != 0) return Result::InvalidKey;
+  if (!isKey(key_)) return Result::InvalidKey;
   // A stream key knows its room; an API key reaches many, so it names one.
   if (roomId.empty() && key_.rfind("dh_sk_", 0) != 0) return Result::InvalidRequest;
   if (key_.rfind("dh_api_", 0) == 0 && options.identity.empty()) return Result::InvalidRequest;
@@ -189,6 +336,7 @@ void Core::disconnect(uint32_t now) {
   started_ = false;
   ended_ = true;
   helloSent_ = false;
+  dropParts();
   phase_ = Phase::Idle;
   grant_.clear();
   failCalls("not_connected", "The connection ended.");
@@ -242,7 +390,7 @@ void Core::httpResponse(int status, const char* body, size_t length, uint32_t re
   if (phase_ != Phase::AwaitWhoami && phase_ != Phase::AwaitGrant) return;
   if (status < 200 || status >= 300) return apiError(status, body, length, retryAfterSeconds, now);
   JsonDocument doc;
-  if (deserializeJson(doc, body, length)) return apiError(0, "", 0, 0, now);
+  if (parse(doc, body, length)) return apiError(0, "", 0, 0, now);
   if (phase_ == Phase::AwaitWhoami) {
     const char* room = doc["roomId"] | "";
     if (std::strcmp(doc["kind"] | "", "stream") != 0 || !*room) {
@@ -266,7 +414,7 @@ void Core::apiError(int status, const char* body, size_t length, uint32_t retryA
   std::string code = status == 0 ? "network_error" : "http_error";
   std::string message;
   JsonDocument doc;
-  if (length && !deserializeJson(doc, body, length)) {
+  if (length && !parse(doc, body, length)) {
     code = doc["error"]["code"] | code.c_str();
     message = doc["error"]["message"] | "";
   }
@@ -311,17 +459,20 @@ void Core::opened(uint32_t now) {
     for (auto& entry : methods_) rpc.add(entry.first);
   }
   JsonDocument grant;
-  if (deserializeJson(grant, grant_)) return;
+  if (parse(grant, grant_.data(), grant_.size())) return;
   hello["grant"] = grant.as<JsonVariantConst>();
   // A grant joins once: the next socket gets a new one.
   grant_.clear();
   errorDelay_ = false;
-  helloSent_ = write(hello);
+  ready_ = false;
+  dropParts();
+  helloSent_ = write(hello) == Result::Ok;
 }
 
 void Core::closed(uint32_t now) {
   now_ = now;
   helloSent_ = false;
+  dropParts();
   if (!started_) return;
   if (phase_ != Phase::Socket) return;
   grant_.clear();
@@ -383,21 +534,119 @@ void Core::tick(uint32_t now) {
 void Core::received(const char* text, size_t length, uint32_t now) {
   now_ = now;
   JsonDocument frame;
-  if (deserializeJson(frame, text, length)) return;
-  if (!frame.is<JsonObject>()) return;
-  onFrame(frame, now);
+  const DeserializationError error = parse(frame, text, length);
+  if (error == DeserializationError::NoMemory) return didntFit(length, now);
+  if (error || !frame.is<JsonObject>()) return;
+  std::string none;
+  onFrame(frame, none, now);
 }
 
-void Core::onFrame(JsonDocument& doc, uint32_t now) {
+void Core::receivedPart(const char* text, size_t length, bool first, bool last, uint32_t now) {
+  now_ = now;
+  if (first) {
+    dropParts();
+    inParts_ = true;
+  }
+  if (!inParts_) return;  // the rest of a message that isn't text
+  partsSize_ += length;
+  if (!skipping_ && length) {
+    if (fits(length)) {
+      parts_.emplace_back(text, length);
+    } else {
+      // Read past the rest of it: a message this board can't take doesn't cost it the connection.
+      skipping_ = true;
+      parts_.clear();
+    }
+  }
+  if (!last) return;
+  const size_t size = partsSize_;
+  std::string bytes;
+  bool fit = !skipping_ && takeBytes(bytes);
+  JsonDocument frame;
+  DeserializationError error;
+  if (fit) {
+    error = parse(frame, parts_);
+    fit = error != DeserializationError::NoMemory;
+  }
+  dropParts();
+  if (!fit) {
+    frame.clear();
+    return didntFit(size, now);
+  }
+  if (error || !frame.is<JsonObject>()) return;
+  onFrame(frame, bytes, now);
+}
+
+/**
+ * Decode a data message's base64 straight out of its parts, freeing them on
+ * the way, and leave the rest of the message to the JSON parser: as a JSON
+ * string, 15 KiB would need 48 KB for a moment, 32 of it in one piece. Raw,
+ * `"b64":"` is always that field: inside a JSON string its quotes are escaped.
+ * False when the bytes don't fit in memory.
+ */
+bool Core::takeBytes(std::string& bytes) {
+  static const char key[] = "\"b64\":\"";
+  if (parts_.empty() || parts_.front().compare(0, 11, "{\"t\":\"data\"") != 0) return true;
+  size_t at = parts_.front().find(key);
+  if (at == std::string::npos) return true;
+  at += sizeof(key) - 1;
+  const size_t most = (partsSize_ - at) / 4 * 3 + 3;
+  if (!fits(most)) return false;
+  bytes.reserve(most);
+  std::string start = parts_.front().substr(0, at);
+  Base64Decoder decoder;
+  for (; !parts_.empty(); at = 0) {
+    std::string& part = parts_.front();
+    const size_t quote = part.find('"', at);
+    const size_t end = quote == std::string::npos ? part.size() : quote;
+    if (!decoder.add(part.data() + at, end - at, bytes)) {
+      parts_.clear();  // not base64: nothing is left to parse, so the message is ignored
+      return true;
+    }
+    if (quote != std::string::npos) {
+      part.erase(0, quote);
+      break;
+    }
+    parts_.pop_front();
+  }
+  parts_.push_front(std::move(start));
+  return true;
+}
+
+void Core::dropParts() {
+  parts_.clear();
+  partsSize_ = 0;
+  inParts_ = false;
+  skipping_ = false;
+}
+
+/** A message from the room was too large for the memory this board has free: say so, and carry on without it. */
+void Core::didntFit(size_t bytes, uint32_t now) {
+  char what[96];
+  std::snprintf(what, sizeof(what), "A message of %lu bytes didn't fit in this board's free memory.", static_cast<unsigned long>(bytes));
+  if (phase_ == Phase::Socket && !ready_) {
+    // It was the room itself (a crowded one): there's no connection without it. Try again when it may have changed.
+    reconnectDelayMs_ = kMaxBackoffMs;
+    errorDelay_ = true;
+    for (auto& handler : errorHandlers_) handler("out_of_memory", what, kMaxBackoffMs / 1000);
+    closed(now);
+    return;
+  }
+  for (auto& handler : errorHandlers_) handler("out_of_memory", what, 0);
+}
+
+/** `bytes`: a data message's payload, when it came in parts and is decoded already. */
+void Core::onFrame(JsonDocument& doc, std::string& bytes, uint32_t now) {
   JsonObjectConst frame = doc.as<JsonObjectConst>();
   const char* t = frame["t"] | "";
   if (std::strcmp(t, "ready") == 0) return onReady(frame, now);
   if (std::strcmp(t, "error") == 0) {
     const char* code = frame["code"] | "unavailable";
     const char* message = frame["message"] | "";
-    // Another device connected with this identity and took its place. Taking it back would only start the
-    // two evicting each other, forever: end the connection; the app decides whether to connect again.
-    if (std::strcmp(code, "superseded") == 0) {
+    // Another device connected with this identity and took its place, or someone removed this one from the
+    // room. Coming back by itself would start two devices evicting each other forever, or undo what an admin
+    // did (LINK-3): end the connection; the app decides whether to connect again.
+    if (std::strcmp(code, "superseded") == 0 || std::strcmp(code, "removed") == 0) {
       for (auto& handler : errorHandlers_) handler(code, message, 0);
       disconnect(now);
       return;
@@ -409,7 +658,7 @@ void Core::onFrame(JsonDocument& doc, uint32_t now) {
     return;
   }
   if (state_ != State::Connected && state_ != State::Reconnecting) return;
-  if (std::strcmp(t, "data") == 0) return onData(frame, now);
+  if (std::strcmp(t, "data") == 0) return onData(doc, bytes, now);
   if (std::strcmp(t, "request") == 0) return onRequest(frame);
   if (std::strcmp(t, "result") == 0) return onResult(frame);
   if (std::strcmp(t, "refused") == 0) {
@@ -458,15 +707,20 @@ void Core::onFrame(JsonDocument& doc, uint32_t now) {
 }
 
 void Core::onReady(JsonObjectConst frame, uint32_t now) {
-  (void)now;
+  // Gives the memory back too: clear() would keep what a crowded room took.
+  std::vector<Participant>().swap(participants_);
+  JsonArrayConst others = frame["participants"].as<JsonArrayConst>();
+  const size_t crowd = others.size() * kParticipantBytes;
+  if (crowd > kSmall && !fits(crowd)) return didntFit(measureJson(frame), now);
+  ready_ = true;
   roomId_ = frame["room"] | "";
   identity_ = frame["identity"] | "";
   can_ = stringsFrom(frame["can"]);
   Estop estop = estopFrom(frame["estop"]);
   const bool estopChanged = estop.active != estop_.active || estop.at != estop_.at;
   estop_ = estop;
-  participants_.clear();
-  for (JsonObjectConst p : frame["participants"].as<JsonArrayConst>()) participants_.push_back(participantFrom(p));
+  participants_.reserve(others.size());
+  for (JsonObjectConst p : others) participants_.push_back(participantFrom(p));
   backoffMs_ = 1000;
   reconnectDelayMs_ = 1000;
   setState(State::Connected);
@@ -476,19 +730,27 @@ void Core::onReady(JsonObjectConst frame, uint32_t now) {
   }
 }
 
-void Core::onData(JsonObjectConst frame, uint32_t now) {
+void Core::onData(JsonDocument& doc, std::string& bytes, uint32_t now) {
+  JsonObjectConst frame = doc.as<JsonObjectConst>();
   Message message;
   message.topic = frame["topic"] | "";
   JsonVariantConst from = frame["from"];
   message.hasSender = from.is<const char*>();
   if (message.hasSender) message.from = from.as<const char*>();
-  if (frame["text"].is<const char*>()) {
-    message.payload = frame["text"].as<const char*>();
-  } else if (frame["b64"].is<const char*>()) {
-    if (!base64Decode(frame["b64"].as<const char*>(), message.payload)) return;
-  } else {
-    return;
-  }
+  const bool text = frame["text"].is<const char*>();
+  // With its size: bytes that happen to be text may hold zeros.
+  JsonString value = frame[text ? "text" : "b64"].as<JsonString>();
+  if (value.isNull()) return;
+  if (!bytes.empty()) {
+    message.payload = std::move(bytes);
+  } else if (value.size() > kSmall && !fits(text ? value.size() : value.size() / 4 * 3)) {
+    const size_t size = measureJson(frame);
+    doc.clear();
+    return didntFit(size, now);
+  } else if (text) message.payload.assign(value.c_str(), value.size());
+  else if (!base64Decode(value.c_str(), message.payload)) return;
+  // The handlers get the memory back.
+  doc.clear();
   auto range = topicHandlers_.equal_range(message.topic);
   // dh.* is the platform's own (v1 heartbeats and the like): only a handler for that exact topic sees it,
   // never "*" and never a failsafe, so it can't count as a command.
@@ -530,6 +792,13 @@ void Core::onRequest(JsonObjectConst frame) {
     answer["ok"] = true;
     answer["payload"] = request.answer().as<JsonVariantConst>();
   }
+  const Result sent = write(answer);
+  if (sent != Result::TooLarge && sent != Result::InvalidRequest) return;
+  // RPC-2: the caller hears that the answer can't be sent, instead of timing out.
+  answer["payload"] = nullptr;
+  answer["ok"] = false;
+  answer["error"]["code"] = "rpc_error";
+  answer["error"]["message"] = sent == Result::TooLarge ? "The answer is too large to send." : "The answer isn't UTF-8.";
   write(answer);
 }
 
@@ -577,39 +846,63 @@ Result Core::canSend(const char* topic) const {
   return Result::Ok;
 }
 
-Result Core::sendPayload(const char* topic, const char* field, const std::string& value, const SendOptions& options) {
-  JsonDocument frame;
-  frame["t"] = "data";
-  frame["topic"] = topic;
-  frame[field] = value;
-  if (!options.reliable) frame["reliable"] = false;
+Result Core::sendPayload(const char* topic, const uint8_t* data, size_t length, bool text, const SendOptions& options) {
+  Result ok = canSend(topic);
+  if (ok != Result::Ok) return ok;
+  if (length > kMaxPayload) return Result::TooLarge;
+  if (!writer_) return Result::NotConnected;
+  JsonDocument envelope;
+  envelope["t"] = "data";
+  envelope["topic"] = topic;
+  if (!options.reliable) envelope["reliable"] = false;
   if (!options.to.empty()) {
-    JsonArray to = frame["to"].to<JsonArray>();
+    JsonArray to = envelope["to"].to<JsonArray>();
     for (auto& identity : options.to) to.add(identity);
   }
-  return write(frame) ? Result::Ok : Result::NotConnected;
+  // Base64 adds a third; JSON escapes can make text six times longer. A large text goes as whichever is shorter,
+  // and text that isn't UTF-8 (a noisy serial line) as the bytes it is.
+  const size_t b64 = (length + 2) / 3 * 4;
+  size_t encoded = text ? escapedSize(data, length) : b64;
+  if (text && ((encoded > kSmall && encoded > b64) || !isUtf8(data, length))) {
+    text = false;
+    encoded = b64;
+  }
+  // The payload is written straight into the frame, which is allocated once: a board sending 15 KiB has room for it once.
+  const char* field = text ? ",\"text\":\"" : ",\"b64\":\"";
+  const size_t size = measureJson(envelope) + std::strlen(field) + encoded + 1;
+  if (size > kMaxDataFrame || (size > kSmall && !fits(size))) return Result::TooLarge;
+  std::string frame;
+  frame.reserve(size);
+  serializeJson(envelope, frame);
+  if (!isUtf8(frame)) return Result::InvalidRequest;
+  frame.pop_back();  // the closing brace: the payload goes before it
+  frame += field;
+  if (text) appendEscaped(frame, data, length);
+  else appendBase64(frame, data, length);
+  frame += "\"}";
+  return writer_(frame) ? Result::Ok : Result::NotConnected;
 }
 
 Result Core::Data::send(const char* topic, const char* text, const SendOptions& options) {
-  return send(topic, std::string(text ? text : ""), options);
+  if (!text) text = "";
+  return core_.sendPayload(topic, reinterpret_cast<const uint8_t*>(text), std::strlen(text), true, options);
 }
 
 Result Core::Data::send(const char* topic, const std::string& text, const SendOptions& options) {
-  Result ok = core_.canSend(topic);
-  if (ok != Result::Ok) return ok;
-  if (text.size() > kMaxPayload) return Result::TooLarge;
-  return core_.sendPayload(topic, "text", text, options);
+  return core_.sendPayload(topic, reinterpret_cast<const uint8_t*>(text.data()), text.size(), true, options);
 }
 
 Result Core::Data::send(const char* topic, const uint8_t* data, size_t length, const SendOptions& options) {
-  Result ok = core_.canSend(topic);
-  if (ok != Result::Ok) return ok;
-  if (length > kMaxPayload) return Result::TooLarge;
-  return core_.sendPayload(topic, "b64", base64Encode(data, length), options);
+  return core_.sendPayload(topic, data, length, false, options);
 }
 
 Result Core::Data::send(const char* topic, const JsonDocument& doc, const SendOptions& options) {
+  Result ok = core_.canSend(topic);
+  if (ok != Result::Ok) return ok;
+  const size_t size = measureJson(doc);
+  if (size > kMaxPayload || (size > kSmall && !core_.fits(size))) return Result::TooLarge;
   std::string text;
+  text.reserve(size);
   serializeJson(doc, text);
   return send(topic, text, options);
 }
@@ -643,6 +936,7 @@ Result Core::Rpc::call(const char* identity, const char* method, const JsonDocum
   if (!identity || !*identity || !validName(method, 64)) return Result::InvalidRequest;
   if (core_.state_ != State::Connected) return Result::NotConnected;
   if (!core_.can("data.publish")) return Result::InsufficientCapability;
+  if (core_.estop_.active) return Result::Estopped;
   const uint32_t id = core_.nextCallId_++;
   JsonDocument frame;
   frame["t"] = "call";
@@ -651,7 +945,8 @@ Result Core::Rpc::call(const char* identity, const char* method, const JsonDocum
   frame["method"] = method;
   frame["payload"] = payload.as<JsonVariantConst>();
   frame["timeoutMs"] = timeoutMs;
-  if (!core_.write(frame)) return Result::NotConnected;
+  const Result sent = core_.write(frame);
+  if (sent != Result::Ok) return sent;
   // The relay answers within timeoutMs; the grace covers a link that dies meanwhile.
   core_.calls_[id] = PendingCall{std::move(done), core_.now_ + timeoutMs + kCallGraceMs};
   return Result::Ok;

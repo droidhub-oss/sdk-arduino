@@ -61,11 +61,12 @@ void DroidHub::wifi(const char* ssid, const char* password, const char* hostname
 }
 
 bool DroidHub::begin(const char* key, const char* baseUrl) {
-  if (!key || (strncmp(key, "dh_api_", 7) != 0 && strncmp(key, "dh_sk_", 6) != 0)) {
+  const std::string trimmed = droidhub::trimKey(key ? key : "");
+  if (!droidhub::isKey(trimmed)) {
     logf("[droidhub] begin() takes an API key (dh_api_...) or a stream key (dh_sk_...)\n");
     return false;
   }
-  configure(key, baseUrl ? baseUrl : DROIDHUB_BASE_URL, relay_.c_str(), CONFIG_IDF_TARGET);
+  configure(trimmed, baseUrl ? baseUrl : DROIDHUB_BASE_URL, relay_.c_str(), CONFIG_IDF_TARGET);
   // Arduino-ESP32's random() draws from the hardware RNG.
   setRandom([] { return static_cast<uint32_t>(random(0x7FFFFFFF)); });
   setWriter([this](const std::string& frame) {
@@ -84,12 +85,16 @@ droidhub::Result DroidHub::connect(const char* roomId, const droidhub::ConnectOp
 }
 
 void DroidHub::disconnect() {
-  if (socketOpen_) {
-    closeReported_ = true;
-    ws_.disconnect();
-    socketOpen_ = false;
-  }
+  closeSocket();
   Core::disconnect(millis());
+}
+
+/** Let go of the socket, open or half open. Whoever calls this has told the core, or is about to. */
+void DroidHub::closeSocket() {
+  closeReported_ = true;
+  ws_.disconnect();
+  closeReported_ = false;
+  socketOpen_ = false;
 }
 
 void DroidHub::request(const droidhub::HttpRequest& req) {
@@ -138,6 +143,8 @@ void DroidHub::openSocket() {
   }
   logf("[droidhub] connecting %s://%s:%u%s\n", url.tls ? "wss" : "ws", url.host.c_str(), url.port, url.path.c_str());
   socketStartedAt_ = millis();
+  // begin() forgets the client's last connection without freeing it.
+  closeSocket();
   // begin() resets the client's retry timer, so it connects on the next ws_.loop().
   if (url.tls) {
     ws_.beginSslWithCA(url.host.c_str(), url.port, url.path.c_str(), caCert_ ? caCert_ : droidhub::kRootCAs);
@@ -171,6 +178,12 @@ void DroidHub::onSocket(WStype_t type, uint8_t* payload, size_t length) {
     case WStype_TEXT:
       received(reinterpret_cast<const char*>(payload), length, millis());
       break;
+    // The relay sends a message over 15 KiB in parts: the WebSocket library hangs up on a frame that large.
+    case WStype_FRAGMENT_TEXT_START:
+    case WStype_FRAGMENT:
+    case WStype_FRAGMENT_FIN:
+      receivedPart(reinterpret_cast<const char*>(payload), length, type == WStype_FRAGMENT_TEXT_START, type == WStype_FRAGMENT_FIN, millis());
+      break;
     default:
       break;
   }
@@ -190,10 +203,8 @@ void DroidHub::watchWifi() {
       lastWifiTry_ = millis();
       // Stop now rather than when the socket notices, seconds later.
       if (socketOpen_) {
-        socketOpen_ = false;
-        closeReported_ = true;
         closed(millis());
-        ws_.disconnect();
+        closeSocket();
       }
     }
   }
@@ -225,6 +236,8 @@ void DroidHub::loop() {
         logf("[droidhub] the relay didn't answer\n");
         closed(millis());
       }
+      // The connection ended here first (removed, superseded, no answer): don't leave its socket open.
+      if (!wantsSocket()) closeSocket();
     }
   }
   tick(millis());

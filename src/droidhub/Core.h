@@ -15,7 +15,7 @@
 #include "Types.h"
 
 #ifndef DROIDHUB_VERSION
-#define DROIDHUB_VERSION "0.1.0"
+#define DROIDHUB_VERSION "0.1.1"
 #endif
 
 /** What every API request sends as DroidHub-SDK, and the relay hello as sdk. */
@@ -93,7 +93,8 @@ class Core {
   /**
    * For machines that move: stop after options.timeoutMs without input on
    * options.topics, when the sender leaves, on the e-stop and when the link
-   * drops. The reference stays valid until disconnect().
+   * drops. It closes when the connection ends (disconnect(), `superseded`,
+   * `removed`): after connecting again, make a new one.
    */
   Failsafe& failsafe(const FailsafeOptions& options = FailsafeOptions());
 
@@ -105,7 +106,12 @@ class Core {
   void onParticipantJoined(ParticipantHandler handler) { joinedHandlers_.push_back(std::move(handler)); }
   void onParticipantLeft(ParticipantHandler handler) { leftHandlers_.push_back(std::move(handler)); }
   void onParticipantUpdated(ParticipantHandler handler) { updatedHandlers_.push_back(std::move(handler)); }
-  /** The API or the relay refused the connection (then it retries after retrySeconds), or the room refused a message (retry 0). */
+  /**
+   * The API or the relay refused the connection (then it retries after
+   * retrySeconds). With retry 0 nothing is retried: `superseded` and `removed`
+   * ended the connection, the room refused a message, or one that arrived
+   * didn't fit in memory (`out_of_memory`).
+   */
   void onError(ErrorHandler handler) { errorHandlers_.push_back(std::move(handler)); }
 
   // ------------------------------------------------------------ joining
@@ -119,7 +125,9 @@ class Core {
   /**
    * Join a room, like `dh.room(roomId).connect(options)`. With an empty
    * roomId a stream key joins its own room (found with GET /api/v2/key).
-   * Reconnects by itself, with a new grant each time, until disconnect().
+   * Reconnects by itself, with a new grant each time, until disconnect() or
+   * until another connection takes this identity (`superseded`) or this one is
+   * removed from the room (`removed`).
    */
   Result connect(const std::string& roomId, const ConnectOptions& options, uint32_t now);
   /** Leave for good: Disconnected, failsafes stop and close. */
@@ -146,14 +154,20 @@ class Core {
   void opened(uint32_t now);
   /** The socket closed (or a heartbeat declared it dead). */
   void closed(uint32_t now);
-  /** A text frame arrived. */
+  /** A text message arrived whole, in one frame. */
   void received(const char* text, size_t length, uint32_t now);
+  /** One part of a text message the relay sent in several (WebSocket fragments). The last one completes it. */
+  void receivedPart(const char* text, size_t length, bool first, bool last, uint32_t now);
   /** Run timers: failsafes, call timeouts, the hello deadline. Call often. */
   void tick(uint32_t now);
   /** How long the next attempt waits, after the last failure. */
   uint32_t reconnectDelayMs() const { return reconnectDelayMs_; }
   /** For jitter; defaults to rand(). */
   void setRandom(std::function<uint32_t()> random) { random_ = std::move(random); }
+
+ protected:
+  /** Whether `bytes` more fit in memory with room left to work in. Tests override it. */
+  virtual bool fits(size_t bytes) const;
 
  private:
   struct PendingCall {
@@ -166,12 +180,15 @@ class Core {
   void setState(State state);
   void retryIn(uint32_t ms, uint32_t now);
   void apiError(int status, const char* body, size_t length, uint32_t retryAfterSeconds, uint32_t now);
-  bool write(const JsonDocument& doc);
+  Result write(const JsonDocument& doc);
   Result canSend(const char* topic) const;
-  Result sendPayload(const char* topic, const char* field, const std::string& value, const SendOptions& options);
-  void onFrame(JsonDocument& frame, uint32_t now);
+  Result sendPayload(const char* topic, const uint8_t* data, size_t length, bool text, const SendOptions& options);
+  bool takeBytes(std::string& bytes);
+  void dropParts();
+  void didntFit(size_t bytes, uint32_t now);
+  void onFrame(JsonDocument& frame, std::string& bytes, uint32_t now);
   void onReady(JsonObjectConst frame, uint32_t now);
-  void onData(JsonObjectConst frame, uint32_t now);
+  void onData(JsonDocument& doc, std::string& bytes, uint32_t now);
   void onRequest(JsonObjectConst frame);
   void onResult(JsonObjectConst frame);
   void linkDown(uint32_t now);
@@ -194,6 +211,8 @@ class Core {
   std::string grant_;
   bool started_ = false;
   bool helloSent_ = false;
+  /** This socket has had its ready. */
+  bool ready_ = false;
   bool ended_ = false;
   /** The error frame on this socket set reconnectDelayMs_. */
   bool errorDelay_ = false;
@@ -204,6 +223,11 @@ class Core {
   std::vector<std::string> can_;
   Estop estop_;
   std::vector<Participant> participants_;
+  /** The message arriving in parts: what's here of it, its size so far, and whether it's being skipped. */
+  std::list<std::string> parts_;
+  size_t partsSize_ = 0;
+  bool inParts_ = false;
+  bool skipping_ = false;
   FrameWriter writer_;
   std::function<uint32_t()> random_;
   uint32_t backoffMs_ = 1000;
@@ -223,6 +247,10 @@ class Core {
   std::vector<ErrorHandler> errorHandlers_;
 };
 
+/** A key without the spaces and newlines around it: one pasted from the console often brings some (AUTH-1). */
+std::string trimKey(const std::string& key);
+/** An API key or a stream key, by its prefix. */
+bool isKey(const std::string& key);
 std::string base64Encode(const uint8_t* data, size_t length);
 /** A URL path segment, escaped as encodeURIComponent escapes it. */
 std::string pathSegment(const std::string& value);

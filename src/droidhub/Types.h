@@ -30,11 +30,11 @@ enum class Result : uint8_t {
   NotConnected,
   /** The key or the server doesn't allow it (data.publish). */
   InsufficientCapability,
-  /** The room is e-stopped: nobody can send data until it's cleared. */
+  /** The room is e-stopped: nobody can send data or call a method until it's cleared. */
   Estopped,
   /** A bad topic or method name. */
   InvalidRequest,
-  /** Over 15 KiB. */
+  /** Over 15 KiB, or more than this board has memory to send. */
   TooLarge,
   /** The key isn't a DroidHub key: it starts with neither dh_api_ nor dh_sk_. */
   InvalidKey,
@@ -75,7 +75,7 @@ struct Message {
   const uint8_t* data() const { return reinterpret_cast<const uint8_t*>(payload.data()); }
   size_t length() const { return payload.size(); }
   /** Parse the payload as JSON into `doc`. */
-  DeserializationError json(JsonDocument& doc) const { return deserializeJson(doc, payload); }
+  DeserializationError json(JsonDocument& doc) const;
 };
 
 /** How to join a room: the same options as connect() in the JavaScript SDK. */
@@ -125,8 +125,12 @@ class RpcRequest {
   /** What they sent (null when nothing). */
   JsonVariantConst payload() const { return payload_; }
 
-  /** The answer: fill it in (`req.reply()["percent"] = 87`). Leave it empty to answer null. */
+  /**
+   * The answer: fill it in (`req.reply()["percent"] = 87`). Leave it empty to
+   * answer null. Every call returns the same answer, so fields add up.
+   */
   JsonVariant reply() {
+    if (replied_) return answer_.as<JsonVariant>();
     replied_ = true;
     return answer_.to<JsonVariant>();
   }
@@ -170,7 +174,7 @@ using StateHandler = std::function<void(State)>;
 using EstopHandler = std::function<void(const Estop&)>;
 using CapabilitiesHandler = std::function<void(const std::vector<std::string>&)>;
 using ParticipantHandler = std::function<void(const Participant&)>;
-/** The API or the relay refused the connection, or the room a message: a code, a message, and seconds until the next try (0 for a message). */
+/** The API or the relay refused the connection, the room refused a message, or one didn't fit in memory: a code, a message, and seconds until the next try (0: there's none). */
 using ErrorHandler = std::function<void(const char* code, const char* message, uint32_t retrySeconds)>;
 
 }  // namespace droidhub

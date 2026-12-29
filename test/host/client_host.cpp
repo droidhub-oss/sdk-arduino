@@ -7,6 +7,7 @@
 //   stdout: "H <json>" an HTTP request to make · "W <url>" open the socket ·
 //           "S <json>" a frame to send · "L <text>" what the app saw
 // It runs a small rover: failsafe on "drive", telemetry on request, RPC both ways.
+#include <algorithm>
 #include <cstdio>
 #include <iostream>
 #include <string>
@@ -45,6 +46,9 @@ int main(int argc, char** argv) {
     if (m.json(cmd)) return;
     say("drive " + std::string(m.from) + " l=" + std::to_string(cmd["l"] | 0) + " active=" + (failsafe.active() ? "1" : "0"));
   });
+  ConnectOptions join;
+  if (argc > 5) join.identity = argv[5];
+
   // A command from the room, or from the device itself ("A <cmd>" on stdin, like a sensor timer).
   auto run = [&](const std::string& c, const std::string& from) {
     if (c == "telemetry") {
@@ -56,6 +60,12 @@ int main(int argc, char** argv) {
     } else if (c == "bytes") {
       const uint8_t raw[] = {0, 1, 2, 255};
       say(std::string("send ") + toString(dh.data.send("raw", raw, sizeof(raw))));
+    } else if (c == "big") {
+      std::string all(15 * 1024, 0);
+      for (size_t i = 0; i < all.size(); i++) all[i] = static_cast<char>(i);
+      say(std::string("send ") + toString(dh.data.send("big", reinterpret_cast<const uint8_t*>(all.data()), all.size())));
+    } else if (c == "connect") {
+      say(std::string("connect ") + toString(dh.connect(argc > 4 ? argv[4] : "", join, now)));
     } else if (c == "call") {
       JsonDocument p;
       p["seq"] = 3;
@@ -69,6 +79,11 @@ int main(int argc, char** argv) {
     std::string c = m.text();
     say("cmd " + c + " from " + (m.hasSender ? m.from : std::string("server")));
     run(c, m.from);
+  });
+  dh.data.on("big", [](const Message& m) {
+    uint32_t sum = 0;
+    for (size_t i = 0; i < m.length(); i++) sum = sum * 31 + m.data()[i];
+    say("big " + std::to_string(m.length()) + " " + std::to_string(sum));
   });
   dh.rpc.handle("battery", [](RpcRequest& req) {
     req.reply()["volts"] = 11.7;
@@ -85,8 +100,6 @@ int main(int argc, char** argv) {
   dh.onParticipantLeft([](const Participant& p) { say("left " + p.identity); });
   dh.onError([](const char* code, const char*, uint32_t retry) { say(std::string("error ") + code + " " + std::to_string(retry)); });
 
-  ConnectOptions join;
-  if (argc > 5) join.identity = argv[5];
   Result joined = dh.connect(argc > 4 ? argv[4] : "", join, now);
   if (joined != Result::Ok) say(std::string("connect refused ") + toString(joined));
 
@@ -124,7 +137,14 @@ int main(int argc, char** argv) {
     else if (line[0] == 'T') {
       now = static_cast<uint32_t>(std::stoul(line.substr(2)));
       dh.tick(now);
-    } else if (line[0] == 'F') dh.received(line.data() + 2, line.size() - 2, now);
+    } else if (line[0] == 'F') {
+      // The relay sends more than 15 KiB in parts of 4 KiB, which is how a board gets them.
+      const char* text = line.data() + 2;
+      const size_t size = line.size() - 2;
+      const size_t part = size > 15 * 1024 ? 4 * 1024 : size;
+      if (part == size) dh.received(text, size, now);
+      else for (size_t at = 0; at < size; at += part) dh.receivedPart(text + at, std::min(part, size - at), at == 0, at + part >= size, now);
+    }
     else if (line[0] == 'A') run(line.substr(2), "");
     else if (line[0] == 'E') {
       dh.disconnect(now);

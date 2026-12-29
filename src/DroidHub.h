@@ -43,10 +43,10 @@ class DroidHub : public droidhub::Core {
   DroidHub() = default;
 
   /**
-   * Optional: let the library join and keep a Wi-Fi network, with power save
-   * off for low latency, a failsafe stop the moment the network drops, and a
-   * radio restart when a join gets stuck. Skip it if your sketch manages
-   * Wi-Fi itself.
+   * Optional: let the library join and keep a Wi-Fi network, with a radio
+   * restart when a join gets stuck. Skip it if your sketch manages Wi-Fi
+   * itself. Either way the library turns Wi-Fi power save off, for low
+   * latency, and stops failsafes the moment the network drops.
    */
   void wifi(const char* ssid, const char* password, const char* hostname = nullptr);
 
@@ -60,7 +60,8 @@ class DroidHub : public droidhub::Core {
    * Join a room, like `dh.room(roomId).connect(options)`. A stream key joins
    * its own room when roomId is null; an API key names the room and an
    * identity. Connects in the background and reconnects by itself, with a new
-   * grant each time; call loop() often.
+   * grant each time, until disconnect(), or until the connection is removed
+   * from the room or another one takes its identity. Call loop() often.
    */
   droidhub::Result connect(const char* roomId = nullptr, const droidhub::ConnectOptions& options = droidhub::ConnectOptions());
 
@@ -82,6 +83,7 @@ class DroidHub : public droidhub::Core {
  private:
   void request(const droidhub::HttpRequest& req);
   void openSocket();
+  void closeSocket();
   void onSocket(WStype_t type, uint8_t* payload, size_t length);
   void watchWifi();
   template <typename... Args>

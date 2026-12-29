@@ -96,8 +96,12 @@ void DroidHub::request(const droidhub::HttpRequest& req) {
   HTTPClient http;
   WiFiClientSecure secure;
   WiFiClient plain;
-  http.setConnectTimeout(8000);
-  http.setTimeout(10000);
+  // ERR-6. ESP32's HTTP client counts its timeout from the last data received,
+  // not from the start, and waits 65.5 s at most (a 16-bit count): no limit
+  // (0) means that.
+  const uint32_t timeoutMs = req.timeoutMs == 0 || req.timeoutMs > 65535 ? 65535 : req.timeoutMs;
+  http.setConnectTimeout(static_cast<int32_t>(timeoutMs));
+  http.setTimeout(static_cast<uint16_t>(timeoutMs));
   bool begun;
   if (req.url.rfind("https://", 0) == 0) {
     secure.setCACert(caCert_ ? caCert_ : droidhub::kRootCAs);
@@ -110,6 +114,7 @@ void DroidHub::request(const droidhub::HttpRequest& req) {
     return;
   }
   http.addHeader("Authorization", req.authorization.c_str());
+  http.addHeader("DroidHub-SDK", req.sdk.c_str());
   if (!req.body.empty()) http.addHeader("Content-Type", "application/json");
   const char* keep[] = {"Retry-After"};
   http.collectHeaders(keep, 1);

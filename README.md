@@ -152,11 +152,12 @@ once.
 | `loop()` | Run Wi-Fi, the API calls, the socket, timers and handlers. |
 | `setRelay(url)` | Where the connection travels: the hosted relay by default, or your own (`"ws://192.168.1.20:8787/v1/connect"`). |
 | `setCACert(pem)` | The CAs for HTTPS and `wss://`. Default: ISRG Root X1 and X2 (Let's Encrypt's two roots; the production API chains to X2). |
+| `setHttpTimeout(ms)` | How long an API request may wait: to connect, then for each part of the answer. Default 60000. The ESP32's HTTP client waits 65.5 s at most, which is what 0 (no limit) means. `loop()` waits with it. Every request sends `DroidHub-SDK: arduino/<version>`. |
 | `setLog(Serial)` | Log connecting, errors and drops. |
 | `state()`, `connected()` | `Disconnected`, `Connecting`, `Connected` or `Reconnecting`. |
 | `roomId()`, `identity()` | Once connected. |
 | `can()`, `can("data.publish")` | What this connection may do now; follows the server's `participants.update`. |
-| `estop()` | `.active`, `.at`, `.reason`. |
+| `estop()` | `.active`, `.at`, `.reason`. An e-stop the library can't read counts as active, with a reason saying to update it. A room already e-stopped when you join calls `onEstop` once. |
 | `participants()` | Everyone else in the room: `identity`, `name`, `can`, `video`. |
 
 ### Data

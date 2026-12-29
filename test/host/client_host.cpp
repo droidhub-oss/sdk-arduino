@@ -99,6 +99,8 @@ int main(int argc, char** argv) {
       r["url"] = req.url;
       r["authorization"] = req.authorization;
       r["body"] = req.body;
+      r["sdk"] = req.sdk;
+      r["timeoutMs"] = req.timeoutMs;
       std::string line;
       serializeJson(r, line);
       std::cout << "H " << line << std::endl;

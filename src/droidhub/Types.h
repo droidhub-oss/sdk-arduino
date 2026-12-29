@@ -30,8 +30,8 @@ enum class Result : uint8_t {
   NotConnected,
   /** The key or the server doesn't allow it (data.publish). */
   InsufficientCapability,
-  /** The room is e-stopped: nobody can send data or call a method until it's cleared. */
-  Estopped,
+  /** The room is paused: nobody can send data or call a method until it's resumed. */
+  RoomPaused,
   /** A bad topic or method name. */
   InvalidRequest,
   /** Over 15 KiB, or more than this board has memory to send. */
@@ -43,12 +43,14 @@ enum class Result : uint8_t {
 const char* toString(State state);
 const char* toString(Result result);
 
-/** The room's e-stop. `active` is false once it's cleared. */
-struct Estop {
+/** Whether the room is paused, since when and why: `if (dh.paused())`. */
+struct PauseState {
   bool active = false;
   std::string at;
   /** Empty when none was given. */
   std::string reason;
+
+  explicit operator bool() const { return active; }
 };
 
 /** Someone else in the room. */
@@ -66,7 +68,7 @@ struct Message {
   std::string topic;
   /** The sender's identity. Empty when a server sent it (see hasSender). */
   std::string from;
-  /** False when a server sent it through the API, or the room hadn't announced the sender yet. */
+  /** False when a server sent it through the API. */
   bool hasSender = false;
   /** The bytes, as sent. May hold zero bytes; text() is NUL-terminated anyway. */
   std::string payload;
@@ -171,7 +173,7 @@ using MessageHandler = std::function<void(const Message&)>;
 using RpcHandler = std::function<void(RpcRequest&)>;
 using RpcCallback = std::function<void(const RpcResult&)>;
 using StateHandler = std::function<void(State)>;
-using EstopHandler = std::function<void(const Estop&)>;
+using PausedHandler = std::function<void(const PauseState&)>;
 using CapabilitiesHandler = std::function<void(const std::vector<std::string>&)>;
 using ParticipantHandler = std::function<void(const Participant&)>;
 /** The API or the relay refused the connection, the room refused a message, or one didn't fit in memory: a code, a message, and seconds until the next try (0: there's none). */

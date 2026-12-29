@@ -8,7 +8,7 @@
 namespace {
 
 const char* kReady =
-    R"({"t":"ready","room":"room_1","identity":"sensor-1","can":["data.publish"],"estop":null,"participants":[]})";
+    R"({"t":"ready","room":"room_1","identity":"sensor-1","can":["data.publish"],"paused":null,"participants":[]})";
 
 /** A board in a room, and everything it was asked for. */
 struct Board {
@@ -23,7 +23,7 @@ struct Board {
       requests.push_back(req);
       body = req.method == "GET"
                  ? R"({"kind":"stream","roomId":"room_1"})"
-                 : R"({"transport":{"kind":"livekit","url":"wss://m","token":"t"},"room":{"id":"room_1"},"identity":"sensor-1","can":["data.publish"]})";
+                 : R"({"data":{"kind":"websocket","url":"wss://relay.test/v1/connect?room=room_1","token":"t"},"transport":null,"room":{"id":"room_1"},"identity":"sensor-1","can":["data.publish"]})";
       return 200;
     };
     dh.onError([this](const char* code, const char*, uint32_t retry) { errors.push_back(std::string(code) + ":" + std::to_string(retry)); });

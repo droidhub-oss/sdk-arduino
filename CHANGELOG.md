@@ -4,6 +4,19 @@ Every version of the library, newest first. A release tag `vX.Y.Z` needs a secti
 
 ## [Unreleased]
 
+## [0.2.0] - Unreleased
+
+Data in DroidHub rooms moved to its own WebSocket, for every SDK. **Boards on 0.1 can't join once the server moves**: they are refused with `sdk_outdated`.
+
+### Changed
+
+- The room's e-stop is now a pause. `paused()` replaces `estop()`, `onPaused` replaces `onEstop`, `PauseState` replaces `Estop`, `Result::RoomPaused` replaces `Estopped`, and `FailsafeReason::Paused` replaces `Estop`. It works over the network, so it isn't an emergency stop: that belongs on the machine.
+- `setRelay()` and `DROIDHUB_RELAY` are gone. The API's grant says where to connect.
+- A dropped connection comes back without asking the API, for up to a minute: no second HTTPS handshake, and the first try after 0.25 seconds instead of 1.
+- `revoked` (the board's key was revoked) and `room_closed` (the room was deleted) end the connection, as `removed` and `superseded` do.
+- Every message says who sent it. A newcomer's first ones used to arrive without a sender.
+- The hello carries the grant's token alone, not the whole grant.
+
 ## [0.1.1] - 2026-12-29
 
 Fixes. Sketches written for 0.1.0 compile and run without changes; two of them behave differently, below.

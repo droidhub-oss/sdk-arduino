@@ -1,6 +1,6 @@
 // DroidHub for microcontrollers: join a DroidHub room from an ESP32 for
 // control. Receive commands on topics, send data, answer and make RPC calls,
-// follow the e-stop, and stop safely when commands stop.
+// know when the room is paused, and stop safely when commands stop.
 //
 //   #include <DroidHub.h>
 //   DroidHub dh;
@@ -14,8 +14,8 @@
 //   void loop() { dh.loop(); }
 //
 // It authenticates the way every DroidHub SDK does, with an API key or a
-// stream key. There's no WebRTC on the chip: the connection travels over a
-// WebSocket to the DroidHub data relay, which holds it in the room.
+// stream key, and joins over a WebSocket, as they all do for data. There's no
+// WebRTC on the chip, so no video or audio.
 #pragma once
 
 #include "droidhub/Core.h"
@@ -31,11 +31,6 @@
 #ifndef DROIDHUB_BASE_URL
 /** The DroidHub API, as in the other SDKs. */
 #define DROIDHUB_BASE_URL "https://platform.droidhub.cloud"
-#endif
-
-#ifndef DROIDHUB_RELAY
-/** The data relay that carries the connection. */
-#define DROIDHUB_RELAY "wss://relay.droidhub.cloud/v1/connect"
 #endif
 
 class DroidHub : public droidhub::Core {
@@ -59,9 +54,10 @@ class DroidHub : public droidhub::Core {
   /**
    * Join a room, like `dh.room(roomId).connect(options)`. A stream key joins
    * its own room when roomId is null; an API key names the room and an
-   * identity. Connects in the background and reconnects by itself, with a new
-   * grant each time, until disconnect(), or until the connection is removed
-   * from the room or another one takes its identity. Call loop() often.
+   * identity. Connects in the background and reconnects by itself until
+   * disconnect(), or until the connection is removed, its key is revoked, the
+   * room is deleted or another connection takes its identity. Call loop()
+   * often.
    */
   droidhub::Result connect(const char* roomId = nullptr, const droidhub::ConnectOptions& options = droidhub::ConnectOptions());
 
@@ -70,9 +66,6 @@ class DroidHub : public droidhub::Core {
 
   /** Run the library: Wi-Fi, the API calls, the socket, timers and handlers. Call it every loop(), without long delays. */
   void loop();
-
-  /** Where the connection travels: the hosted relay, or your own ("ws://192.168.1.20:8787/v1/connect"). Before connect(). */
-  void setRelay(const char* url) { relay_ = url ? url : DROIDHUB_RELAY; }
 
   /** The CAs for HTTPS and wss://, in PEM. Default: ISRG Root X1 and X2 (Let's Encrypt). */
   void setCACert(const char* pem) { caCert_ = pem; }
@@ -95,7 +88,6 @@ class DroidHub : public droidhub::Core {
   bool socketOpen_ = false;
   bool closeReported_ = false;
   uint32_t socketStartedAt_ = 0;
-  String relay_ = DROIDHUB_RELAY;
   const char* caCert_ = nullptr;
   Print* log_ = nullptr;
 

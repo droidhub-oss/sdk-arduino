@@ -13,8 +13,8 @@ using namespace droidhub;
 namespace {
 
 std::string grantJson(const char* token = "t1") {
-  return std::string(R"({"transport":{"kind":"livekit","url":"wss://media.test","token":")") + token +
-         R"("},"room":{"id":"room_1"},"identity":"rover-1","can":["data.publish"],"video":null,"expiresAt":"2099-01-01T00:00:00Z"})";
+  return std::string(R"({"data":{"kind":"websocket","url":"wss://relay.test/v1/connect?room=room_1","token":")") + token +
+         R"("},"transport":null,"room":{"id":"room_1"},"identity":"rover-1","can":["data.publish"],"video":null,"expiresAt":"2099-01-01T00:00:00Z"})";
 }
 
 /** The core, on a board with this much memory free. */
@@ -33,7 +33,7 @@ struct Harness {
   int grants = 0;
 
   Harness(const char* rpcMethod = nullptr, const char* key = "dh_sk_test", const char* room = "room_1") {
-    core.configure(key, "https://dh.test/", "wss://relay.test/v1/connect", "esp32c6");
+    core.configure(key, "https://dh.test/", "esp32c6");
     core.setRandom([] { return 0u; });
     core.setWriter([this](const std::string& frame) {
       out.push_back(frame);
@@ -68,10 +68,13 @@ struct Harness {
       core.receivedPart(piece.data(), piece.size(), at == 0, at + part >= frame.size(), now);
     }
   }
-  void ready(const char* can = "[\"data.publish\"]", const char* estop = "null") {
+  void ready(const char* can = "[\"data.publish\"]", const char* paused = "null", const char* ticket = nullptr) {
     open();
-    feed(std::string("{\"t\":\"ready\",\"room\":\"room_1\",\"identity\":\"rover-1\",\"can\":") + can + ",\"estop\":" + estop +
-         ",\"participants\":[{\"identity\":\"pilot\",\"name\":\"Pilot\",\"can\":[\"data.publish\"],\"video\":null}]}");
+    welcome(can, paused, ticket);
+  }
+  void welcome(const char* can = "[\"data.publish\"]", const char* paused = "null", const char* ticket = nullptr) {
+    feed(std::string("{\"t\":\"ready\",\"room\":\"room_1\",\"identity\":\"rover-1\",\"can\":") + can + ",\"paused\":" + paused +
+         (ticket ? std::string(",\"ticket\":\"") + ticket + "\"" : std::string()) + ",\"participants\":[{\"identity\":\"pilot\",\"name\":\"Pilot\",\"can\":[\"data.publish\"],\"video\":null}]}");
   }
   /** After a close: wait out the delay, then join again with a new grant. */
   void rejoin() {
@@ -118,7 +121,7 @@ FailsafeOptions opts(uint32_t timeoutMs, std::vector<std::string> topics = {}) {
 
 // ------------------------------------------------------------------ protocol
 
-void test_auth_is_the_js_sdks_and_the_hello_carries_the_grant() {
+void test_auth_is_the_js_sdks_and_the_hello_carries_the_grants_token() {
   Harness h("battery");
   h.open();
   // The API sees the key exactly as every SDK sends it.
@@ -130,15 +133,16 @@ void test_auth_is_the_js_sdks_and_the_hello_carries_the_grant() {
   // VER-2 and ERR-6: it names the SDK, and gives up after 60 s by default.
   TEST_ASSERT_EQUAL_STRING("arduino/" DROIDHUB_VERSION, h.requests[0].sdk.c_str());
   TEST_ASSERT_EQUAL_UINT32(60000, h.requests[0].timeoutMs);
-  TEST_ASSERT_EQUAL_STRING("wss://relay.test/v1/connect", h.core.relayUrl().c_str());
-  // The relay gets the grant, never the key.
+  // Where to connect is the grant's to say, its query included.
+  TEST_ASSERT_EQUAL_STRING("wss://relay.test/v1/connect?room=room_1", h.core.socketUrl().c_str());
+  // The relay gets the grant's token, never the key.
   JsonDocument hello = h.last();
   TEST_ASSERT_EQUAL_STRING("hello", hello["t"]);
   TEST_ASSERT_EQUAL(1, hello["v"].as<int>());
   TEST_ASSERT_TRUE(hello["key"].isNull());
   TEST_ASSERT_TRUE(h.out.back().find("dh_sk_test") == std::string::npos);
-  TEST_ASSERT_EQUAL_STRING("t1", hello["grant"]["transport"]["token"]);
-  TEST_ASSERT_EQUAL_STRING("room_1", hello["grant"]["room"]["id"]);
+  TEST_ASSERT_EQUAL_STRING("t1", hello["token"]);
+  TEST_ASSERT_TRUE(hello["ticket"].isNull());
   TEST_ASSERT_EQUAL_STRING("arduino/" DROIDHUB_VERSION, hello["sdk"]);
   TEST_ASSERT_EQUAL_STRING("esp32c6", hello["board"]);
   TEST_ASSERT_EQUAL_STRING("battery", hello["rpc"][0]);
@@ -167,7 +171,7 @@ void test_ready_puts_the_connection_in_the_room() {
   TEST_ASSERT_EQUAL_STRING("room_1", h.core.roomId().c_str());
   TEST_ASSERT_EQUAL_STRING("rover-1", h.core.identity().c_str());
   TEST_ASSERT_TRUE(h.core.can("data.publish"));
-  TEST_ASSERT_FALSE(h.core.estop().active);
+  TEST_ASSERT_FALSE(h.core.paused().active);
   TEST_ASSERT_EQUAL(1, h.core.participants().size());
   TEST_ASSERT_EQUAL_STRING("Pilot", h.core.participants()[0].name.c_str());
   TEST_ASSERT_EQUAL(1, states.size());
@@ -269,8 +273,8 @@ void test_send_checks_then_writes_the_frame() {
   TEST_ASSERT_EQUAL(Result::Ok, h.core.data.send("json", doc));
   TEST_ASSERT_EQUAL_STRING("{\"x\":1}", h.last()["text"]);
 
-  h.feed(R"({"t":"estop","estop":{"at":"t","reason":"stop"}})");
-  TEST_ASSERT_EQUAL(Result::Estopped, h.core.data.send("telemetry", "1"));
+  h.feed(R"({"t":"paused","paused":{"at":"t","reason":"stop"}})");
+  TEST_ASSERT_EQUAL(Result::RoomPaused, h.core.data.send("telemetry", "1"));
 }
 
 void test_rpc_request_is_answered() {
@@ -343,52 +347,118 @@ void test_room_events() {
   Harness h;
   h.ready();
   std::vector<std::string> seen;
-  h.core.onEstop([&](const Estop& e) { seen.push_back(e.active ? "estop:" + e.reason : "estop:clear"); });
+  h.core.onPaused([&](const PauseState& p) { seen.push_back(p ? "paused:" + p.reason : "resumed"); });
   h.core.onCapabilities([&](const std::vector<std::string>& can) { seen.push_back("can:" + std::to_string(can.size())); });
   h.core.onParticipantJoined([&](const Participant& p) { seen.push_back("joined:" + p.identity); });
   h.core.onParticipantLeft([&](const Participant& p) { seen.push_back("left:" + p.identity); });
   h.core.onParticipantUpdated([&](const Participant& p) { seen.push_back("updated:" + p.identity); });
   h.core.onState([&](State s) { seen.push_back(std::string("state:") + toString(s)); });
-  h.feed(R"({"t":"estop","estop":{"at":"t","reason":"drill"}})");
-  h.feed(R"({"t":"estop","estop":{"at":"t","reason":"drill"}})");
-  h.feed(R"({"t":"estop","estop":null})");
+  h.feed(R"({"t":"paused","paused":{"at":"t","reason":"drill"}})");
+  h.feed(R"({"t":"paused","paused":{"at":"t","reason":"drill"}})");
+  h.feed(R"({"t":"paused","paused":null})");
   h.feed(R"({"t":"can","can":[]})");
   h.feed(R"({"t":"joined","participant":{"identity":"guest_1","name":null,"can":[],"video":null}})");
   h.feed(R"({"t":"updated","participant":{"identity":"guest_1","name":null,"can":["data.publish"],"video":null}})");
   h.feed(R"({"t":"left","participant":{"identity":"guest_1"}})");
   h.feed(R"({"t":"link","state":"reconnecting"})");
   h.feed(R"({"t":"link","state":"connected"})");
-  const char* expected[] = {"estop:drill", "estop:clear", "can:0", "joined:guest_1", "updated:guest_1", "left:guest_1",
+  const char* expected[] = {"paused:drill", "resumed", "can:0", "joined:guest_1", "updated:guest_1", "left:guest_1",
                             "state:reconnecting", "state:connected"};
   TEST_ASSERT_EQUAL(8, seen.size());
   for (size_t i = 0; i < 8; i++) TEST_ASSERT_EQUAL_STRING(expected[i], seen[i].c_str());
   TEST_ASSERT_EQUAL(1, h.core.participants().size());
 }
 
-void test_estop_at_join_emits_once() {
-  // ESTOP-3: handlers come before the join here, so a room already e-stopped says so.
+void test_a_pause_at_join_emits_once() {
+  // Handlers come before the join here, so a room already paused says so.
   Harness h;
   std::vector<std::string> seen;
-  h.core.onEstop([&](const Estop& e) { seen.push_back(e.active ? "estop:" + e.reason : "estop:clear"); });
+  h.core.onPaused([&](const PauseState& p) { seen.push_back(p ? "paused:" + p.reason : "resumed"); });
   h.ready("[\"data.publish\"]", R"({"at":"t","reason":"drill"})");
   TEST_ASSERT_EQUAL(1, seen.size());
-  TEST_ASSERT_EQUAL_STRING("estop:drill", seen[0].c_str());
-  TEST_ASSERT_TRUE(h.core.estop().active);
+  TEST_ASSERT_EQUAL_STRING("paused:drill", seen[0].c_str());
+  TEST_ASSERT_TRUE(h.core.paused().active);
 }
 
-void test_an_estop_it_cant_read_fails_safe() {
-  // ESTOP-4: an e-stop that's neither null nor an object can't say the room is clear.
+void test_a_dropped_connection_comes_back_with_its_ticket() {
   Harness h;
-  h.ready("[\"data.publish\"]", "true");
-  TEST_ASSERT_TRUE(h.core.estop().active);
-  TEST_ASSERT_TRUE(h.core.estop().reason.find("update") != std::string::npos);
-  TEST_ASSERT_EQUAL(Result::Estopped, h.core.data.send("telemetry", "{}"));
-  h.feed(R"({"t":"estop","estop":null})");
-  TEST_ASSERT_FALSE(h.core.estop().active);
-  h.feed(R"({"t":"estop","estop":"latched"})");
-  TEST_ASSERT_TRUE(h.core.estop().active);
-  h.feed(R"({"t":"estop","estop":{"at":"t","reason":"drill"}})");
-  TEST_ASSERT_EQUAL_STRING("drill", h.core.estop().reason.c_str());
+  h.ready("[\"data.publish\"]", "null", "ticket-1");
+  h.core.closed(h.now);
+  TEST_ASSERT_EQUAL(State::Reconnecting, h.core.state());
+  TEST_ASSERT_EQUAL_MESSAGE(200, h.core.reconnectDelayMs(), "sooner than a new grant would be asked for");
+  h.advance(200);
+  TEST_ASSERT_FALSE_MESSAGE(h.take(), "the API isn't asked");
+  TEST_ASSERT_TRUE(h.core.takeSocketRequest());
+  h.core.opened(h.now);
+  TEST_ASSERT_EQUAL_STRING("ticket-1", h.last()["ticket"]);
+  TEST_ASSERT_TRUE(h.last()["token"].isNull());
+  // Each ready brings the next one.
+  h.welcome("[\"data.publish\"]", "null", "ticket-2");
+  TEST_ASSERT_EQUAL(State::Connected, h.core.state());
+
+  // A relay restarting: another copy takes it at once, whatever retry says.
+  h.feed(R"({"t":"error","code":"shutting_down","message":"m","retry":5})");
+  h.core.closed(h.now);
+  h.advance(200);
+  TEST_ASSERT_TRUE(h.core.takeSocketRequest());
+  h.core.opened(h.now);
+  TEST_ASSERT_EQUAL_STRING("ticket-2", h.last()["ticket"]);
+
+  // Used up or too late: a new grant.
+  h.feed(R"({"t":"error","code":"grant_rejected","message":"m","retry":1})");
+  h.core.closed(h.now);
+  h.advance(1000);
+  TEST_ASSERT_FALSE(h.core.takeSocketRequest());
+  h.ready("[\"data.publish\"]", "null", "ticket-3");
+  TEST_ASSERT_EQUAL(2, h.requests.size());
+}
+
+void test_a_ticket_lasts_a_minute_from_the_drop() {
+  Harness h;
+  h.ready("[\"data.publish\"]", "null", "ticket-1");
+  h.advance(3600 * 1000);  // however long it was connected
+  h.core.closed(h.now);
+  const uint32_t dropped = h.now;
+  int tries = 0;
+  // No relay answers: it keeps trying the ticket, every 4 s at most (-20 %), then asks the API.
+  while (h.now - dropped < 60 * 1000) {
+    h.advance(h.core.reconnectDelayMs());
+    if (!h.core.takeSocketRequest()) break;
+    tries++;
+    h.core.closed(h.now);
+    TEST_ASSERT_LESS_OR_EQUAL(4000, h.core.reconnectDelayMs());
+  }
+  TEST_ASSERT_GREATER_THAN(10, tries);
+  TEST_ASSERT_GREATER_OR_EQUAL(60 * 1000, h.now - dropped);
+  TEST_ASSERT_TRUE_MESSAGE(h.take(), "a new grant");
+}
+
+void test_an_ended_connection_forgets_its_ticket() {
+  for (const char* code : {"superseded", "removed", "revoked", "room_closed"}) {
+    Harness h;
+    h.ready("[\"data.publish\"]", "null", "ticket-1");
+    h.feed(std::string(R"({"t":"error","code":")") + code + R"(","message":"m","retry":30})");
+    h.core.closed(h.now);
+    TEST_ASSERT_EQUAL_MESSAGE(State::Disconnected, h.core.state(), code);
+    h.advance(120 * 1000);
+    TEST_ASSERT_FALSE_MESSAGE(h.take() || h.core.takeSocketRequest(), code);
+    // When the app asks, it's a new connection.
+    h.core.connect("room_1", ConnectOptions(), h.now);
+    h.open();
+    TEST_ASSERT_TRUE(h.last()["ticket"].isNull());
+  }
+}
+
+void test_a_grant_it_cant_use_says_so() {
+  Harness h;
+  std::string code;
+  h.core.onError([&](const char* c, const char*, uint32_t) { code = c; });
+  TEST_ASSERT_TRUE(h.take());
+  h.answer(200, R"({"data":null,"transport":{"kind":"livekit","url":"wss://m","token":"t"},"room":{"id":"room_1"},"identity":"rover-1","can":["data.publish"]})");
+  TEST_ASSERT_EQUAL_STRING("unsupported_transport", code.c_str());
+  TEST_ASSERT_FALSE(h.core.takeSocketRequest());
+  h.advance(60 * 1000);
+  TEST_ASSERT_TRUE_MESSAGE(h.take(), "it asks again a minute later");
 }
 
 void test_errors_set_the_retry_and_backoff_grows_then_resets() {
@@ -422,7 +492,7 @@ void test_errors_set_the_retry_and_backoff_grows_then_resets() {
   }
   TEST_ASSERT_TRUE(h.core.takeSocketRequest());
   h.core.opened(h.now);
-  h.feed(R"({"t":"ready","room":"room_1","identity":"rover-1","can":["data.publish"],"estop":null,"participants":[]})");
+  h.feed(R"({"t":"ready","room":"room_1","identity":"rover-1","can":["data.publish"],"paused":null,"participants":[]})");
   h.core.closed(h.now);
   TEST_ASSERT_EQUAL(800, h.core.reconnectDelayMs());
 }
@@ -513,10 +583,10 @@ void test_api_refusals_wait_as_long_as_they_deserve() {
   TEST_ASSERT_EQUAL(State::Connecting, h.core.state());
 }
 
-void test_every_connection_gets_a_new_grant() {
+void test_without_a_ticket_every_connection_gets_a_new_grant() {
   Harness h;
   h.ready();
-  TEST_ASSERT_EQUAL_STRING("t1", h.last()["grant"]["transport"]["token"]);
+  TEST_ASSERT_EQUAL_STRING("t1", h.last()["token"]);
   h.core.closed(h.now);
   // The used grant is never sent again: a socket opened before a new grant sends nothing.
   size_t before = h.out.size();
@@ -525,7 +595,7 @@ void test_every_connection_gets_a_new_grant() {
   h.rejoin();
   TEST_ASSERT_EQUAL(2, h.requests.size());
   TEST_ASSERT_EQUAL_STRING("POST", h.requests[1].method.c_str());
-  TEST_ASSERT_EQUAL_STRING("t2", h.last()["grant"]["transport"]["token"]);
+  TEST_ASSERT_EQUAL_STRING("t2", h.last()["token"]);
 }
 
 void test_removed_ends_the_connection() {
@@ -668,7 +738,7 @@ void test_a_room_that_doesnt_fit_is_tried_again_later() {
   h.open();
   std::vector<std::string> errors;
   h.core.onError([&](const char* c, const char*, uint32_t retry) { errors.push_back(std::string(c) + ":" + std::to_string(retry)); });
-  std::string crowd = R"({"t":"ready","room":"room_1","identity":"rover-1","can":["data.publish"],"estop":null,"participants":[)";
+  std::string crowd = R"({"t":"ready","room":"room_1","identity":"rover-1","can":["data.publish"],"paused":null,"participants":[)";
   for (int i = 0; i < 250; i++) crowd += (i ? "," : "") + (R"({"identity":"guest_)" + std::to_string(i)) + R"(","name":null,"can":["data.publish"],"video":null})";
   crowd += "]}";
   for (size_t memory : {size_t(2000), size_t(20000)}) {
@@ -733,17 +803,17 @@ void test_every_payload_up_to_15_kib_is_sent() {
   TEST_ASSERT_EQUAL(Result::TooLarge, h.core.data.send("t", "x", many));
 }
 
-void test_rpc_call_fails_at_once_while_estopped() {
+void test_rpc_call_fails_at_once_while_paused() {
   Harness h;
   h.ready();
-  h.feed(R"({"t":"estop","estop":{"at":"t","reason":"drill"}})");
+  h.feed(R"({"t":"paused","paused":{"at":"t","reason":"drill"}})");
   const size_t before = h.out.size();
   int done = 0;
-  TEST_ASSERT_EQUAL(Result::Estopped, h.core.rpc.call("pilot", "ack", [&](const RpcResult&) { done++; }));
+  TEST_ASSERT_EQUAL(Result::RoomPaused, h.core.rpc.call("pilot", "ack", [&](const RpcResult&) { done++; }));
   TEST_ASSERT_EQUAL_MESSAGE(before, h.out.size(), "nothing is sent");
   h.advance(60000);
   TEST_ASSERT_EQUAL_MESSAGE(0, done, "a call that didn't start has no result");
-  h.feed(R"({"t":"estop","estop":null})");
+  h.feed(R"({"t":"paused","paused":null})");
   TEST_ASSERT_EQUAL(Result::Ok, h.core.rpc.call("pilot", "ack", [&](const RpcResult&) { done++; }));
 }
 
@@ -826,9 +896,9 @@ void test_failsafe_timeout_and_resume() {
   h.advance(20);
   TEST_ASSERT_EQUAL_STRING("stop:timeout", w.joined().c_str());
   TEST_ASSERT_EQUAL(FailsafeReason::Timeout, w.f->reason());
-  h.feed(R"({"t":"estop","estop":{"at":"t","reason":"x"}})");
+  h.feed(R"({"t":"paused","paused":{"at":"t","reason":"x"}})");
   TEST_ASSERT_EQUAL_STRING("stop:timeout", w.joined().c_str());
-  h.feed(R"({"t":"estop","estop":null})");
+  h.feed(R"({"t":"paused","paused":null})");
   h.input();
   TEST_ASSERT_EQUAL_STRING("stop:timeout,resume", w.joined().c_str());
   w.f->close();
@@ -875,21 +945,21 @@ void test_failsafe_server_input_has_no_sender() {
   TEST_ASSERT_EQUAL(0, w.seen.size());
 }
 
-void test_failsafe_estop() {
+void test_failsafe_pause() {
   Harness h;
   h.ready();
   Watch w(h.core);
-  h.feed(R"({"t":"estop","estop":{"at":"t","reason":"x"}})");
-  TEST_ASSERT_EQUAL_STRING("stop:estop", w.joined().c_str());
+  h.feed(R"({"t":"paused","paused":{"at":"t","reason":"x"}})");
+  TEST_ASSERT_EQUAL_STRING("stop:paused", w.joined().c_str());
   h.input();
   TEST_ASSERT_EQUAL(FailsafeState::Stopped, w.f->state());
-  h.feed(R"({"t":"estop","estop":null})");
+  h.feed(R"({"t":"paused","paused":null})");
   TEST_ASSERT_EQUAL(FailsafeState::Stopped, w.f->state());
   h.input();
-  TEST_ASSERT_EQUAL_STRING("stop:estop,resume", w.joined().c_str());
+  TEST_ASSERT_EQUAL_STRING("stop:paused,resume", w.joined().c_str());
 }
 
-void test_failsafe_link_drop_and_gateway_reconnecting() {
+void test_failsafe_link_drop_and_relay_reconnecting() {
   Harness h;
   h.ready();
   Watch w(h.core);
@@ -902,7 +972,7 @@ void test_failsafe_link_drop_and_gateway_reconnecting() {
   TEST_ASSERT_EQUAL(FailsafeState::Stopped, w.f->state());
   h.input();
   TEST_ASSERT_EQUAL_STRING("stop:reconnecting,resume", w.joined().c_str());
-  // The gateway's own room link dropping counts the same.
+  // The relay losing the room counts the same.
   h.feed(R"({"t":"link","state":"reconnecting"})");
   TEST_ASSERT_EQUAL_STRING("stop:reconnecting,resume,stop:reconnecting", w.joined().c_str());
 }
@@ -931,13 +1001,13 @@ void test_failsafe_made_before_the_room_starts_stopped() {
   TEST_ASSERT_EQUAL_STRING("stop:reconnecting,resume", w.joined().c_str());
 }
 
-void test_failsafe_made_in_an_estopped_room() {
+void test_failsafe_made_in_a_paused_room() {
   Harness h;
   h.ready("[\"data.publish\"]", "{\"at\":\"t\",\"reason\":\"x\"}");
   Watch w(h.core);
-  TEST_ASSERT_EQUAL(FailsafeReason::Estop, w.f->reason());
+  TEST_ASSERT_EQUAL(FailsafeReason::Paused, w.f->reason());
   h.advance(1);
-  TEST_ASSERT_EQUAL_STRING("stop:estop", w.joined().c_str());
+  TEST_ASSERT_EQUAL_STRING("stop:paused", w.joined().c_str());
 }
 
 void test_failsafe_many_on_one_device() {
@@ -963,11 +1033,11 @@ void test_failsafe_survives_millis_rollover() {
 
 int main() {
   UNITY_BEGIN();
-  RUN_TEST(test_auth_is_the_js_sdks_and_the_hello_carries_the_grant);
+  RUN_TEST(test_auth_is_the_js_sdks_and_the_hello_carries_the_grants_token);
   RUN_TEST(test_a_stream_key_finds_its_room);
   RUN_TEST(test_connect_checks_like_the_js_sdk);
   RUN_TEST(test_api_refusals_wait_as_long_as_they_deserve);
-  RUN_TEST(test_every_connection_gets_a_new_grant);
+  RUN_TEST(test_without_a_ticket_every_connection_gets_a_new_grant);
   RUN_TEST(test_http_timeout_is_set_per_client);
   RUN_TEST(test_ready_puts_the_connection_in_the_room);
   RUN_TEST(test_data_reaches_topic_and_star_handlers);
@@ -978,8 +1048,11 @@ int main() {
   RUN_TEST(test_rpc_request_is_answered);
   RUN_TEST(test_rpc_call_result_timeout_and_link_drop);
   RUN_TEST(test_room_events);
-  RUN_TEST(test_estop_at_join_emits_once);
-  RUN_TEST(test_an_estop_it_cant_read_fails_safe);
+  RUN_TEST(test_a_pause_at_join_emits_once);
+  RUN_TEST(test_a_dropped_connection_comes_back_with_its_ticket);
+  RUN_TEST(test_a_ticket_lasts_a_minute_from_the_drop);
+  RUN_TEST(test_an_ended_connection_forgets_its_ticket);
+  RUN_TEST(test_a_grant_it_cant_use_says_so);
   RUN_TEST(test_errors_set_the_retry_and_backoff_grows_then_resets);
   RUN_TEST(test_link_drop_and_end);
   RUN_TEST(test_removed_ends_the_connection);
@@ -988,7 +1061,7 @@ int main() {
   RUN_TEST(test_a_message_that_doesnt_fit_is_skipped_and_reported);
   RUN_TEST(test_a_room_that_doesnt_fit_is_tried_again_later);
   RUN_TEST(test_every_payload_up_to_15_kib_is_sent);
-  RUN_TEST(test_rpc_call_fails_at_once_while_estopped);
+  RUN_TEST(test_rpc_call_fails_at_once_while_paused);
   RUN_TEST(test_rpc_that_cant_be_sent_says_so);
   RUN_TEST(test_reply_twice_keeps_the_first);
   RUN_TEST(test_base64_round_trip);
@@ -996,11 +1069,11 @@ int main() {
   RUN_TEST(test_failsafe_topics);
   RUN_TEST(test_failsafe_active_before_handlers_and_sender_left);
   RUN_TEST(test_failsafe_server_input_has_no_sender);
-  RUN_TEST(test_failsafe_estop);
-  RUN_TEST(test_failsafe_link_drop_and_gateway_reconnecting);
+  RUN_TEST(test_failsafe_pause);
+  RUN_TEST(test_failsafe_link_drop_and_relay_reconnecting);
   RUN_TEST(test_failsafe_end_stops_for_good);
   RUN_TEST(test_failsafe_made_before_the_room_starts_stopped);
-  RUN_TEST(test_failsafe_made_in_an_estopped_room);
+  RUN_TEST(test_failsafe_made_in_a_paused_room);
   RUN_TEST(test_failsafe_many_on_one_device);
   RUN_TEST(test_failsafe_survives_millis_rollover);
   return UNITY_END();

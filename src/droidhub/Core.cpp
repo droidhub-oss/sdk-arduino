@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 namespace droidhub {
 
@@ -20,9 +21,18 @@ constexpr size_t kSmall = 4 * 1024;
 constexpr size_t kHeadroom = 8 * 1024;
 /** What one participant takes in memory. */
 constexpr size_t kParticipantBytes = 200;
+constexpr uint32_t kMinBackoffMs = 1000;
 constexpr uint32_t kMaxBackoffMs = 60000;
+constexpr uint32_t kMinTicketBackoffMs = 250;
+constexpr uint32_t kMaxTicketBackoffMs = 5000;
+/** How long after a drop a ticket still brings the connection back. */
+constexpr uint32_t kTicketMs = 60000;
 /** A call's local deadline past its own timeout: the relay answers first unless the link died. */
 constexpr uint32_t kCallGraceMs = 3000;
+
+bool oneOf(const char* code, std::initializer_list<const char*> codes) {
+  return std::any_of(codes.begin(), codes.end(), [&](const char* c) { return std::strcmp(code, c) == 0; });
+}
 
 bool validName(const char* s, size_t max) {
   if (!s || !*s) return false;
@@ -193,25 +203,6 @@ DeserializationError parse(JsonDocument& doc, std::list<std::string>& parts) {
   return deserializeJson(doc, source);
 }
 
-/**
- * The room's e-stop from a relay frame: null when clear, an object when
- * latched. Anything else can't say whether the room is e-stopped, so it counts
- * as e-stopped (fail safe, ESTOP-4). The relay reads the room's state, its
- * version included, and sends what its SDK made of it.
- */
-Estop estopFrom(JsonVariantConst e) {
-  Estop estop;
-  if (e.isNull()) return estop;
-  estop.active = true;
-  if (!e.is<JsonObjectConst>()) {
-    estop.reason = "This SDK can't read the room's safety state: update it.";
-    return estop;
-  }
-  estop.at = e["at"] | "";
-  estop.reason = e["reason"] | "";
-  return estop;
-}
-
 }  // namespace
 
 DeserializationError Message::json(JsonDocument& doc) const { return parse(doc, payload.data(), payload.size()); }
@@ -259,8 +250,8 @@ const char* toString(Result result) {
       return "not_connected";
     case Result::InsufficientCapability:
       return "insufficient_capability";
-    case Result::Estopped:
-      return "estopped";
+    case Result::RoomPaused:
+      return "room_paused";
     case Result::InvalidRequest:
       return "invalid_request";
     case Result::TooLarge:
@@ -277,12 +268,10 @@ bool Core::can(const char* capability) const {
   return std::find(can_.begin(), can_.end(), capability) != can_.end();
 }
 
-void Core::configure(const std::string& key, const std::string& baseUrl, const std::string& relayUrl,
-                     const std::string& board) {
+void Core::configure(const std::string& key, const std::string& baseUrl, const std::string& board) {
   key_ = trimKey(key);
   baseUrl_ = baseUrl;
   while (!baseUrl_.empty() && baseUrl_.back() == '/') baseUrl_.pop_back();
-  relayUrl_ = relayUrl;
   board_ = board;
 }
 
@@ -323,8 +312,10 @@ Result Core::connect(const std::string& roomId, const ConnectOptions& options, u
   options_ = options;
   started_ = true;
   ended_ = false;
-  backoffMs_ = 1000;
-  reconnectDelayMs_ = 1000;
+  backoffMs_ = kMinBackoffMs;
+  reconnectDelayMs_ = kMinBackoffMs;
+  token_.clear();
+  ticket_.clear();
   phase_ = roomId_.empty() ? Phase::NeedWhoami : Phase::NeedGrant;
   setState(State::Connecting);
   return Result::Ok;
@@ -338,7 +329,8 @@ void Core::disconnect(uint32_t now) {
   helloSent_ = false;
   dropParts();
   phase_ = Phase::Idle;
-  grant_.clear();
+  token_.clear();
+  ticket_.clear();
   failCalls("not_connected", "The connection ended.");
   setState(State::Disconnected);
   for (auto& f : failsafes_) f.disconnected();
@@ -402,7 +394,15 @@ void Core::httpResponse(int status, const char* body, size_t length, uint32_t re
     phase_ = Phase::NeedGrant;
     return;
   }
-  grant_.assign(body, length);
+  JsonObjectConst data = doc["data"];
+  token_ = data["token"] | "";
+  socketUrl_ = data["url"] | "";
+  if (std::strcmp(data["kind"] | "", "websocket") != 0 || token_.empty() || socketUrl_.empty()) {
+    token_.clear();
+    for (auto& handler : errorHandlers_) handler("unsupported_transport", "This version of the library can't carry data the way this server asks. Update it.", 60);
+    retryIn(60 * 1000, now);
+    return;
+  }
   phase_ = Phase::NeedSocket;
 }
 
@@ -448,7 +448,7 @@ bool Core::takeSocketRequest() {
 
 void Core::opened(uint32_t now) {
   now_ = now;
-  if (!started_ || phase_ != Phase::Socket || grant_.empty()) return;
+  if (!started_ || phase_ != Phase::Socket || (token_.empty() && ticket_.empty())) return;
   JsonDocument hello;
   hello["t"] = "hello";
   hello["v"] = 1;
@@ -458,11 +458,9 @@ void Core::opened(uint32_t now) {
     JsonArray rpc = hello["rpc"].to<JsonArray>();
     for (auto& entry : methods_) rpc.add(entry.first);
   }
-  JsonDocument grant;
-  if (parse(grant, grant_.data(), grant_.size())) return;
-  hello["grant"] = grant.as<JsonVariantConst>();
-  // A grant joins once: the next socket gets a new one.
-  grant_.clear();
+  if (!ticket_.empty()) hello["ticket"] = ticket_;
+  else hello["token"] = token_;
+  token_.clear();  // it joins once: without a ticket, the next socket needs a new grant
   errorDelay_ = false;
   ready_ = false;
   dropParts();
@@ -475,7 +473,10 @@ void Core::closed(uint32_t now) {
   dropParts();
   if (!started_) return;
   if (phase_ != Phase::Socket) return;
-  grant_.clear();
+  token_.clear();
+  // Still waiting for the room (not back since the last drop): the minute runs from that drop.
+  if (ready_) ticketUntil_ = now + kTicketMs;
+  ready_ = false;
   linkDown(now);
   // An error frame said when to come back; any other close backs off.
   if (!errorDelay_) backoff();
@@ -484,11 +485,17 @@ void Core::closed(uint32_t now) {
 }
 
 void Core::backoff() {
-  // 1 s doubling to 60 s, ±20 % jitter, so many clients don't reconnect in step.
+  // Doubling, ±20 % jitter, so many clients don't reconnect in step: from 250 ms to 5 s with a ticket, which
+  // only asks the relay, and from 1 s to 60 s when it takes a new grant from the API.
   const uint32_t jitter = backoffMs_ / 5;
   const uint32_t spread = jitter ? random_() % (2 * jitter + 1) : 0;
   reconnectDelayMs_ = backoffMs_ - jitter + spread;
-  backoffMs_ = std::min(backoffMs_ * 2, kMaxBackoffMs);
+  backoffMs_ = std::min(backoffMs_ * 2, ticket_.empty() ? kMaxBackoffMs : kMaxTicketBackoffMs);
+}
+
+void Core::dropTicket() {
+  ticket_.clear();
+  backoffMs_ = std::max(backoffMs_, kMinBackoffMs);
 }
 
 void Core::linkDown(uint32_t now) {
@@ -512,7 +519,8 @@ void Core::failCalls(const char* code, const char* message) {
 void Core::tick(uint32_t now) {
   now_ = now;
   if (started_ && phase_ == Phase::Waiting && static_cast<int32_t>(now - retryAt_) >= 0) {
-    phase_ = roomId_.empty() ? Phase::NeedWhoami : Phase::NeedGrant;
+    if (!ticket_.empty() && static_cast<int32_t>(now - ticketUntil_) >= 0) dropTicket();
+    phase_ = !ticket_.empty() ? Phase::NeedSocket : roomId_.empty() ? Phase::NeedWhoami : Phase::NeedGrant;
   }
   for (auto it = calls_.begin(); it != calls_.end();) {
     if (static_cast<int32_t>(now - it->second.deadline) >= 0) {
@@ -643,14 +651,22 @@ void Core::onFrame(JsonDocument& doc, std::string& bytes, uint32_t now) {
   if (std::strcmp(t, "error") == 0) {
     const char* code = frame["code"] | "unavailable";
     const char* message = frame["message"] | "";
-    // Another device connected with this identity and took its place, or someone removed this one from the
-    // room. Coming back by itself would start two devices evicting each other forever, or undo what an admin
-    // did (LINK-3): end the connection; the app decides whether to connect again.
-    if (std::strcmp(code, "superseded") == 0 || std::strcmp(code, "removed") == 0) {
+    // Another device connected with this identity and took its place, someone removed this one from the room,
+    // or the key or the room is gone. Coming back by itself would start two devices evicting each other
+    // forever, or undo what an admin did (LINK-3): end the connection; the app decides whether to connect again.
+    if (oneOf(code, {"superseded", "removed", "revoked", "room_closed"})) {
       for (auto& handler : errorHandlers_) handler(code, message, 0);
       disconnect(now);
       return;
     }
+    // A relay restarting, or one that lost the room: another copy takes the ticket right away.
+    if (!ticket_.empty() && oneOf(code, {"shutting_down", "unavailable", "too_slow"})) {
+      backoff();
+      errorDelay_ = true;
+      for (auto& handler : errorHandlers_) handler(code, message, (reconnectDelayMs_ + 999) / 1000);
+      return;
+    }
+    dropTicket();
     uint32_t retry = frame["retry"] | 10;
     reconnectDelayMs_ = retry * 1000;
     errorDelay_ = true;
@@ -667,14 +683,7 @@ void Core::onFrame(JsonDocument& doc, std::string& bytes, uint32_t now) {
     for (auto& handler : errorHandlers_) handler(code, message, 0);
     return;
   }
-  if (std::strcmp(t, "estop") == 0) {
-    Estop estop = estopFrom(frame["estop"]);
-    if (estop.active == estop_.active && estop.at == estop_.at && estop.reason == estop_.reason) return;
-    estop_ = estop;
-    for (auto& f : failsafes_) f.estop(estop.active);
-    for (auto& handler : estopHandlers_) handler(estop_);
-    return;
-  }
+  if (std::strcmp(t, "paused") == 0) return setPaused(frame["paused"]);
   if (std::strcmp(t, "can") == 0) {
     can_ = stringsFrom(frame["can"]);
     for (auto& handler : canHandlers_) handler(can_);
@@ -716,18 +725,26 @@ void Core::onReady(JsonObjectConst frame, uint32_t now) {
   roomId_ = frame["room"] | "";
   identity_ = frame["identity"] | "";
   can_ = stringsFrom(frame["can"]);
-  Estop estop = estopFrom(frame["estop"]);
-  const bool estopChanged = estop.active != estop_.active || estop.at != estop_.at;
-  estop_ = estop;
+  ticket_ = frame["ticket"] | "";
   participants_.reserve(others.size());
   for (JsonObjectConst p : others) participants_.push_back(participantFrom(p));
-  backoffMs_ = 1000;
-  reconnectDelayMs_ = 1000;
+  backoffMs_ = ticket_.empty() ? kMinBackoffMs : kMinTicketBackoffMs;
+  reconnectDelayMs_ = backoffMs_;
+  // Before the state: a handler that hears "connected" can already see that nothing may be sent.
+  setPaused(frame["paused"]);
   setState(State::Connected);
-  if (estopChanged) {
-    for (auto& f : failsafes_) f.estop(estop_.active);
-    for (auto& handler : estopHandlers_) handler(estop_);
-  }
+}
+
+/** Null when the room isn't paused, an object when it is. */
+void Core::setPaused(JsonVariantConst p) {
+  PauseState paused;
+  paused.active = !p.isNull();
+  paused.at = p["at"] | "";
+  paused.reason = p["reason"] | "";
+  if (paused.active == paused_.active && paused.at == paused_.at && paused.reason == paused_.reason) return;
+  paused_ = paused;
+  for (auto& f : failsafes_) f.paused(paused_.active);
+  for (auto& handler : pausedHandlers_) handler(paused_);
 }
 
 void Core::onData(JsonDocument& doc, std::string& bytes, uint32_t now) {
@@ -760,7 +777,7 @@ void Core::onData(JsonDocument& doc, std::string& bytes, uint32_t now) {
   }
   // The failsafe sees input before the app's handlers, so `active()` is current inside them.
   const bool up = linkUp();
-  for (auto& f : failsafes_) f.input(message.topic, message.from, message.hasSender, up, estop_.active, now);
+  for (auto& f : failsafes_) f.input(message.topic, message.from, message.hasSender, up, paused_.active, now);
   for (auto it = range.first; it != range.second; ++it) it->second(message);
   auto all = topicHandlers_.equal_range("*");
   for (auto it = all.first; it != all.second; ++it) it->second(message);
@@ -842,7 +859,7 @@ Result Core::canSend(const char* topic) const {
   if (!validTopic(topic)) return Result::InvalidRequest;
   if (state_ != State::Connected) return Result::NotConnected;
   if (!can("data.publish")) return Result::InsufficientCapability;
-  if (estop_.active) return Result::Estopped;
+  if (paused_.active) return Result::RoomPaused;
   return Result::Ok;
 }
 
@@ -936,7 +953,7 @@ Result Core::Rpc::call(const char* identity, const char* method, const JsonDocum
   if (!identity || !*identity || !validName(method, 64)) return Result::InvalidRequest;
   if (core_.state_ != State::Connected) return Result::NotConnected;
   if (!core_.can("data.publish")) return Result::InsufficientCapability;
-  if (core_.estop_.active) return Result::Estopped;
+  if (core_.paused_.active) return Result::RoomPaused;
   const uint32_t id = core_.nextCallId_++;
   JsonDocument frame;
   frame["t"] = "call";
@@ -956,7 +973,7 @@ Result Core::Rpc::call(const char* identity, const char* method, const JsonDocum
 
 Failsafe& Core::failsafe(const FailsafeOptions& options) {
   // Made before begin() it waits for the room like any other; made after end() it's closed.
-  failsafes_.emplace_back(options, linkUp(), ended_, estop_.active, now_);
+  failsafes_.emplace_back(options, linkUp(), ended_, paused_.active, now_);
   return failsafes_.back();
 }
 

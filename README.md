@@ -233,3 +233,7 @@ end-to-end test.
 ## License
 
 MIT
+
+## Releases
+
+Versions follow semver; `CHANGELOG.md` says what changed in each. To release, set the same version in `library.properties` and `library.json`, add its `## [X.Y.Z]` section to the changelog, and push the tag `vX.Y.Z`. The release workflow checks they agree, runs the tests, publishes to the PlatformIO registry (with a `PLATFORMIO_AUTH_TOKEN` secret) and creates the GitHub release. The Arduino Library Manager picks up new tags by itself once the repository is registered in [arduino/library-registry](https://github.com/arduino/library-registry).

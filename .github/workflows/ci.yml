@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: Unit tests (native)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install platformio
+      - run: pio test -e native
+
+  examples:
+    name: Examples on ${{ matrix.board }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [seeed_xiao_esp32c6, esp32dev, esp32-s3-devkitc-1, seeed_xiao_esp32c3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ matrix.board }}-${{ hashFiles('library.json') }}
+      - run: pip install platformio
+      - name: Compile every example
+        run: |
+          # build-examples.sh prints only errors and sizes; fail on any FAILED or error line.
+          out=$(tools/build-examples.sh "${{ matrix.board }}")
+          echo "$out"
+          if echo "$out" | grep -qE "FAILED|error"; then exit 1; fi
+
+  lint:
+    name: Arduino library lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/arduino-lint-action@v2
+        with:
+          library-manager: update
+          compliance: strict

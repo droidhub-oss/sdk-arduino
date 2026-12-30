@@ -1,6 +1,6 @@
 // A DroidHub connection without any network code. It authenticates the way
 // every DroidHub SDK does (the key as a Bearer token to API v2), asks for a
-// connect grant, and holds the room connection through the data relay
+// connect grant, and holds the room connection over a WebSocket
 // (PROTOCOL.md): HTTP requests and frames out, answers and frames in, timers
 // on tick(). The Arduino class (DroidHub.h) does the networking; another
 // platform can do its own.
@@ -15,7 +15,7 @@
 #include "Types.h"
 
 #ifndef DROIDHUB_VERSION
-#define DROIDHUB_VERSION "0.1.1"
+#define DROIDHUB_VERSION "0.2.0"
 #endif
 
 /** What every API request sends as DroidHub-SDK, and the relay hello as sdk. */
@@ -45,8 +45,8 @@ class Core {
   /** What this connection may do now ("data.publish", ...). Follows the server's changes. */
   const std::vector<std::string>& can() const { return can_; }
   bool can(const char* capability) const;
-  /** The room's e-stop. While active, nobody can send data. */
-  const Estop& estop() const { return estop_; }
+  /** Whether the room is paused. While it is, nobody can send data. */
+  const PauseState& paused() const { return paused_; }
   /** Everyone else in the room right now. */
   const std::vector<Participant>& participants() const { return participants_; }
 
@@ -55,7 +55,7 @@ class Core {
   class Data {
    public:
     explicit Data(Core& core) : core_(core) {}
-    /** Send text (often JSON) on a topic. Needs data.publish; refused while e-stopped. */
+    /** Send text (often JSON) on a topic. Needs data.publish; refused while the room is paused. */
     Result send(const char* topic, const char* text, const SendOptions& options = SendOptions());
     Result send(const char* topic, const std::string& text, const SendOptions& options = SendOptions());
     /** Send bytes on a topic. */
@@ -92,7 +92,7 @@ class Core {
 
   /**
    * For machines that move: stop after options.timeoutMs without input on
-   * options.topics, when the sender leaves, on the e-stop and when the link
+   * options.topics, when the sender leaves, on a pause and when the link
    * drops. It closes when the connection ends (disconnect(), `superseded`,
    * `removed`): after connecting again, make a new one.
    */
@@ -101,15 +101,15 @@ class Core {
   // ------------------------------------------------------------ events
 
   void onState(StateHandler handler) { stateHandlers_.push_back(std::move(handler)); }
-  void onEstop(EstopHandler handler) { estopHandlers_.push_back(std::move(handler)); }
+  void onPaused(PausedHandler handler) { pausedHandlers_.push_back(std::move(handler)); }
   void onCapabilities(CapabilitiesHandler handler) { canHandlers_.push_back(std::move(handler)); }
   void onParticipantJoined(ParticipantHandler handler) { joinedHandlers_.push_back(std::move(handler)); }
   void onParticipantLeft(ParticipantHandler handler) { leftHandlers_.push_back(std::move(handler)); }
   void onParticipantUpdated(ParticipantHandler handler) { updatedHandlers_.push_back(std::move(handler)); }
   /**
    * The API or the relay refused the connection (then it retries after
-   * retrySeconds). With retry 0 nothing is retried: `superseded` and `removed`
-   * ended the connection, the room refused a message, or one that arrived
+   * retrySeconds). With retry 0 nothing is retried: `superseded`, `removed`,
+   * `revoked` and `room_closed` ended the connection, the room refused a message, or one that arrived
    * didn't fit in memory (`out_of_memory`).
    */
   void onError(ErrorHandler handler) { errorHandlers_.push_back(std::move(handler)); }
@@ -118,16 +118,16 @@ class Core {
 
   /**
    * The key (an API key or a stream key) and the API it belongs to, like
-   * `new DroidHub({ key, baseUrl })`. `relayUrl` carries the connection;
-   * `board` describes the client to the relay.
+   * `new DroidHub({ key, baseUrl })`. `board` describes the client to the
+   * relay.
    */
-  void configure(const std::string& key, const std::string& baseUrl, const std::string& relayUrl, const std::string& board);
+  void configure(const std::string& key, const std::string& baseUrl, const std::string& board);
   /**
    * Join a room, like `dh.room(roomId).connect(options)`. With an empty
    * roomId a stream key joins its own room (found with GET /api/v2/key).
-   * Reconnects by itself, with a new grant each time, until disconnect() or
-   * until another connection takes this identity (`superseded`) or this one is
-   * removed from the room (`removed`).
+   * Reconnects by itself until disconnect(), or until another connection takes
+   * this identity (`superseded`), this one is removed (`removed`, `revoked`)
+   * or the room is deleted (`room_closed`).
    */
   Result connect(const std::string& roomId, const ConnectOptions& options, uint32_t now);
   /** Leave for good: Disconnected, failsafes stop and close. */
@@ -140,17 +140,17 @@ class Core {
   bool takeHttpRequest(HttpRequest& out);
   /** The answer: its status (0 when there was none), body and Retry-After seconds. */
   void httpResponse(int status, const char* body, size_t length, uint32_t retryAfterSeconds, uint32_t now);
-  /** True once when it's time to open the socket to relayUrl(). */
+  /** True once when it's time to open the socket to socketUrl(). */
   bool takeSocketRequest();
   /** True from takeSocketRequest() until that socket's close: the time to run the socket. */
   bool wantsSocket() const { return phase_ == Phase::Socket; }
-  const std::string& relayUrl() const { return relayUrl_; }
-  void setRelayUrl(const std::string& url) { relayUrl_ = url; }
+  /** Where the connection travels, as the grant says. */
+  const std::string& socketUrl() const { return socketUrl_; }
   /** How long an API request may go without an answer, in ms (default 60000; 0: no limit). */
   void setHttpTimeout(uint32_t ms) { httpTimeoutMs_ = ms; }
   uint32_t httpTimeout() const { return httpTimeoutMs_; }
   void setWriter(FrameWriter writer) { writer_ = std::move(writer); }
-  /** The socket opened: send the hello with the grant. */
+  /** The socket opened: say hello, with the grant's token or the last connection's ticket. */
   void opened(uint32_t now);
   /** The socket closed (or a heartbeat declared it dead). */
   void closed(uint32_t now);
@@ -179,6 +179,7 @@ class Core {
 
   void setState(State state);
   void retryIn(uint32_t ms, uint32_t now);
+  void setPaused(JsonVariantConst paused);
   void apiError(int status, const char* body, size_t length, uint32_t retryAfterSeconds, uint32_t now);
   Result write(const JsonDocument& doc);
   Result canSend(const char* topic) const;
@@ -194,21 +195,25 @@ class Core {
   void linkDown(uint32_t now);
   void failCalls(const char* code, const char* message);
   void backoff();
+  void dropTicket();
   bool linkUp() const { return state_ == State::Connected; }
   static Participant participantFrom(JsonObjectConst p);
   static std::vector<std::string> stringsFrom(JsonArrayConst a);
 
   std::string key_;
   std::string baseUrl_;
-  std::string relayUrl_;
+  std::string socketUrl_;
   std::string board_;
   uint32_t httpTimeoutMs_ = 60000;
   std::string roomId_;
   ConnectOptions options_;
   Phase phase_ = Phase::Idle;
   uint32_t retryAt_ = 0;
-  /** The connect grant for the next socket, as the API sent it. */
-  std::string grant_;
+  /** The grant's token for the next socket. It joins once. */
+  std::string token_;
+  /** Brings a dropped connection back without the API. Each works once, within a minute of the drop. */
+  std::string ticket_;
+  uint32_t ticketUntil_ = 0;
   bool started_ = false;
   bool helloSent_ = false;
   /** This socket has had its ready. */
@@ -221,7 +226,7 @@ class Core {
   State state_ = State::Disconnected;
   std::string identity_;
   std::vector<std::string> can_;
-  Estop estop_;
+  PauseState paused_;
   std::vector<Participant> participants_;
   /** The message arriving in parts: what's here of it, its size so far, and whether it's being skipped. */
   std::list<std::string> parts_;
@@ -239,7 +244,7 @@ class Core {
   std::map<uint32_t, PendingCall> calls_;
   std::list<Failsafe> failsafes_;
   std::vector<StateHandler> stateHandlers_;
-  std::vector<EstopHandler> estopHandlers_;
+  std::vector<PausedHandler> pausedHandlers_;
   std::vector<CapabilitiesHandler> canHandlers_;
   std::vector<ParticipantHandler> joinedHandlers_;
   std::vector<ParticipantHandler> leftHandlers_;

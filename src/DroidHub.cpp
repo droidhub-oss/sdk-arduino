@@ -66,7 +66,7 @@ bool DroidHub::begin(const char* key, const char* baseUrl) {
     logf("[droidhub] begin() takes an API key (dh_api_...) or a stream key (dh_sk_...)\n");
     return false;
   }
-  configure(trimmed, baseUrl ? baseUrl : DROIDHUB_BASE_URL, relay_.c_str(), CONFIG_IDF_TARGET);
+  configure(trimmed, baseUrl ? baseUrl : DROIDHUB_BASE_URL, CONFIG_IDF_TARGET);
   // Arduino-ESP32's random() draws from the hardware RNG.
   setRandom([] { return static_cast<uint32_t>(random(0x7FFFFFFF)); });
   setWriter([this](const std::string& frame) {
@@ -77,16 +77,14 @@ bool DroidHub::begin(const char* key, const char* baseUrl) {
 }
 
 droidhub::Result DroidHub::connect(const char* roomId, const droidhub::ConnectOptions& options) {
-  // The relay may have been set after begin().
-  setRelayUrl(relay_.c_str());
   droidhub::Result result = Core::connect(roomId ? roomId : "", options, millis());
   if (result != droidhub::Result::Ok) logf("[droidhub] connect() refused: %s\n", droidhub::toString(result));
   return result;
 }
 
 void DroidHub::disconnect() {
+  Core::disconnect(millis());  // says goodbye over the socket, so it goes first
   closeSocket();
-  Core::disconnect(millis());
 }
 
 /** Let go of the socket, open or half open. Whoever calls this has told the core, or is about to. */
@@ -136,8 +134,8 @@ void DroidHub::request(const droidhub::HttpRequest& req) {
 
 void DroidHub::openSocket() {
   Url url;
-  if (!parseUrl(String(relayUrl().c_str()), url)) {
-    logf("[droidhub] the relay URL starts with wss:// or ws://\n");
+  if (!parseUrl(String(socketUrl().c_str()), url)) {
+    logf("[droidhub] the grant's address starts with wss:// or ws://\n");
     closed(millis());
     return;
   }

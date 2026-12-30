@@ -1,19 +1,18 @@
 # DroidHub for microcontrollers
 
 Join a DroidHub room from an ESP32 for control: receive commands on topics,
-send data, answer and make RPC calls, follow the room's e-stop, and stop
-safely when commands stop. It's the same SDK as `@droidhub/sdk` in the
+send data, answer and make RPC calls, know when the room is
+paused, and stop safely when commands stop. It's the same SDK as `@droidhub/sdk` in the
 places that matter: it takes the same keys (an API key or a stream key),
 authenticates the same way (the key as a Bearer token to API v2), joins rooms
 with the same `connect()`, and to everyone else in the room it's an ordinary
 connection, so a browser, a Python app or your server talks to it with the
 same data and RPC calls they use with anything else.
 
-There's no WebRTC on the chip. After it authenticates and gets a connect
-grant from the API (the same grant `dh.room(id).grant()` returns in
-JavaScript), the connection travels over a WebSocket to the DroidHub data
-relay, which holds it in the room ([protocol](PROTOCOL.md)). No video or
-audio: this library is for control.
+After it authenticates and gets a connect grant from the API (the same grant
+`dh.room(id).grant()` returns in JavaScript), it joins over a WebSocket, as
+every DroidHub SDK does for data ([protocol](PROTOCOL.md)). There's no WebRTC
+on the chip, so no video or audio: this library is for control.
 
 DroidHub has no notion of devices. Registering your hardware, its telemetry
 and who may reach it belong to your app: your server mints each board a key
@@ -108,16 +107,16 @@ const { volts } = await conn.rpc.call("rover-1", "battery");
    token: `POST /api/v2/rooms/:id/connect` with `can: ["data.publish"]`
    (first `GET /api/v2/key` when a stream key connects without a room id).
    Refusals come straight from the API: an invalid key, a full room.
-2. It opens a WebSocket to the relay and hands over the grant. The key never
-   leaves the board except to the API.
-3. The relay joins the room with the grant's token. Every reconnect starts
-   again at step 1 with a new grant: a grant is good for one join, within 15
-   minutes.
+2. It opens a WebSocket to the address in the grant and says hello with the
+   grant's token. The key never leaves the board except to the API.
+3. It's in the room. When the link drops it comes back by itself within a
+   minute without asking the API; after longer it starts again at step 1.
 
-It keeps trying until it's in the room, and rejoins after every drop. Two
+It keeps trying until it's in the room, and rejoins after every drop. Four
 things end the connection for good, with state `Disconnected`: another
-connection taking its identity (`superseded`), and someone removing it from the
-room (`removed`). To join again, call `connect()` from your `loop()`, not from a
+connection taking its identity (`superseded`), someone removing it from the
+room (`removed`), its key being revoked (`revoked`) and the room being deleted
+(`room_closed`). To join again, call `connect()` from your `loop()`, not from a
 handler, or restart the board.
 
 ## Stop when commands stop
@@ -129,14 +128,14 @@ stops once per stop, for the first of:
 |---|---|
 | `Timeout` | no input on `topics` for `timeoutMs` (default 500 ms; 0 turns the timer off) |
 | `SenderLeft` | the connection sending the input left the room |
-| `Estop` | the room was e-stopped |
+| `Paused` | the room was paused |
 | `Reconnecting` | the socket dropped, Wi-Fi dropped, or the relay lost the room |
-| `Disconnected` | the connection ended: `disconnect()`, `superseded` or `removed` |
+| `Disconnected` | the connection ended: `disconnect()`, `superseded`, `removed`, `revoked` or `room_closed` |
 
 A failsafe made before the board is in the room starts stopped and fires
 `onStop` on the next loop, so motors start safe at boot. Input that arrives
-with the link up and no e-stop makes it active again and fires `onResume`;
-reconnecting or clearing the e-stop alone doesn't. Messages still reach your
+with the link up and the room not paused makes it active again and fires
+`onResume`; reconnecting or resuming the room alone doesn't. Messages still reach your
 handlers while it's stopped: check `failsafe->active()`. Drivers keep a
 machine moving by sending at least every `timeoutMs`, repeating the last
 command when nothing changed.
@@ -158,17 +157,16 @@ once.
 |---|---|
 | `wifi(ssid, password, hostname?)` | Optional: join and keep a Wi-Fi network, with a radio restart when a join gets stuck. Skip it if your sketch manages Wi-Fi. Either way, the library turns Wi-Fi power save off each time Wi-Fi comes up, for the lowest latency, and stops failsafes the moment it drops. |
 | `begin(key, baseUrl?)` | The key, like `new DroidHub({ key, baseUrl })`: an API key or a stream key. Spaces and newlines around it are ignored. Returns false for one that isn't a DroidHub key. `baseUrl` defaults to `https://platform.droidhub.cloud`. Nothing connects yet. |
-| `connect(roomId?, options?)` | Join a room, like `dh.room(roomId).connect(options)`. A stream key joins its own room when `roomId` is null (found with `GET /api/v2/key`, like `dh.whoami()`). An API key names the room and `options.identity`. Returns `InvalidKey` for a key that isn't a DroidHub key and `InvalidRequest` for a missing room or identity, before any request. Reconnects by itself, with a new grant each time, until `disconnect()`, `superseded` or `removed`. |
+| `connect(roomId?, options?)` | Join a room, like `dh.room(roomId).connect(options)`. A stream key joins its own room when `roomId` is null (found with `GET /api/v2/key`, like `dh.whoami()`). An API key names the room and `options.identity`. Returns `InvalidKey` for a key that isn't a DroidHub key and `InvalidRequest` for a missing room or identity, before any request. Reconnects by itself until `disconnect()`, `superseded`, `removed`, `revoked` or `room_closed`. |
 | `disconnect()` | Leave for good: state `Disconnected`, failsafes stop and close. |
 | `loop()` | Run Wi-Fi, the API calls, the socket, timers and handlers. |
-| `setRelay(url)` | Where the connection travels: the hosted relay by default, or your own (`"ws://192.168.1.20:8787/v1/connect"`). |
 | `setCACert(pem)` | The CAs for HTTPS and `wss://`. Default: ISRG Root X1 and X2 (Let's Encrypt's two roots; the production API chains to X2). |
 | `setHttpTimeout(ms)` | How long an API request may wait: to connect, then for each part of the answer. Default 60000. The ESP32's HTTP client waits 65.5 s at most, which is what 0 (no limit) means. `loop()` waits with it. Every request sends `DroidHub-SDK: arduino/<version>`. |
 | `setLog(Serial)` | Log connecting, errors and drops. |
 | `state()`, `connected()` | `Disconnected`, `Connecting`, `Connected` or `Reconnecting`. |
 | `roomId()`, `identity()` | Once connected. |
 | `can()`, `can("data.publish")` | What this connection may do now; follows the server's `participants.update`. |
-| `estop()` | `.active`, `.at`, `.reason`. An e-stop the library can't read counts as active, with a reason saying to update it. A room already e-stopped when you join calls `onEstop` once. |
+| `paused()` | Whether the room is paused: `if (dh.paused())`, with `.at` and `.reason`. A room already paused when you join calls `onPaused` once. |
 | `participants()` | Everyone else in the room: `identity`, `name`, `can`, `video`. |
 
 ### Data
@@ -185,7 +183,7 @@ dh.data.on("*", ...);                                                 // every t
 ```
 
 `send()` returns `Ok`, `NotConnected`, `InsufficientCapability` (no
-`data.publish`), `Estopped`, `InvalidRequest` (a bad topic; `dh.` is
+`data.publish`), `RoomPaused`, `InvalidRequest` (a bad topic; `dh.` is
 reserved) or `TooLarge`; `droidhub::toString(r)` names it. A message the room
 refuses after it left the board reaches `onError` with retry 0. `m.hasSender`
 is false for messages a server sent with `room.data.send`.
@@ -214,16 +212,15 @@ dh.rpc.call("pilot", "ack", payload, [](const droidhub::RpcResult& r) {
 ```
 
 Handlers answer before they return. `call()` returns a `Result` like `send()`,
-`Estopped` during an e-stop included, and `done` runs only when it's `Ok`.
-Calls work with every DroidHub SDK: the relay uses the same RPC as the
-JavaScript and Python SDKs. A call or an answer is at most about 15 KiB of
+`RoomPaused` included, and `done` runs only when it's `Ok`.
+Calls work with every DroidHub SDK. A call or an answer is at most about 15 KiB of
 JSON; a handler's larger answer reaches the caller as `rpc_error`.
 
 ### Events
 
 ```cpp
 dh.onState([](droidhub::State s) { ... });
-dh.onEstop([](const droidhub::Estop& e) { ... });
+dh.onPaused([](const droidhub::PauseState& p) { ... });
 dh.onCapabilities([](const std::vector<std::string>& can) { ... });
 dh.onParticipantJoined / onParticipantLeft / onParticipantUpdated([](const droidhub::Participant& p) { ... });
 dh.onError([](const char* code, const char* message, uint32_t retrySeconds) { ... });
@@ -233,11 +230,11 @@ dh.onError([](const char* code, const char* message, uint32_t retrySeconds) { ..
 for a revoked or wrong key and `identity_fixed`, wait 60 s; `room_full` or
 `too_many_connections`, 30 s; `rate_limited`, its Retry-After), and the
 relay's when it ends a connection (`grant_rejected`, 1 s, with a new grant;
-`unavailable`, 10 s; `shutting_down`, 5 s). No answer at all backs off from 1 s
-to 60 s. `network_error` means no answer.
+`shutting_down`, `unavailable` and `too_slow`, back within a second or so). No
+answer at all backs off from 1 s to 60 s. `network_error` means no answer.
 
-With `retrySeconds` 0 there's no next try. `superseded` and `removed` ended the
-connection. Any other code is about one message: the room refused it, or it
+With `retrySeconds` 0 there's no next try. `superseded`, `removed`, `revoked`
+and `room_closed` ended the connection. Any other code is about one message: the room refused it, or it
 didn't fit in memory (`out_of_memory`). A room too crowded for the board's
 memory is `out_of_memory` with 60 s.
 

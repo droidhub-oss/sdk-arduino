@@ -1,7 +1,7 @@
 // The library's core as a process, for end-to-end tests without a board: a
 // test harness makes its HTTPS requests, owns its WebSocket, and pipes both
 // through stdin/stdout.
-//   client_host <key> <baseUrl> <relayUrl> [roomId] [identity]
+//   client_host <key> <baseUrl> [roomId] [identity]
 //   stdin:  "R <status> <retryAfter> <body>" an HTTP answer · "O" socket opened ·
 //           "C" socket closed · "T <ms>" tick · "F <json>" a frame · "A <cmd>" a local command
 //   stdout: "H <json>" an HTTP request to make · "W <url>" open the socket ·
@@ -21,13 +21,13 @@ static void say(const std::string& line) {
 }
 
 int main(int argc, char** argv) {
-  if (argc < 4) {
-    std::cerr << "usage: client_host <key> <baseUrl> <relayUrl> [roomId] [identity]\n";
+  if (argc < 3) {
+    std::cerr << "usage: client_host <key> <baseUrl> [roomId] [identity]\n";
     return 2;
   }
   Core dh;
   uint32_t now = 0;
-  dh.configure(argv[1], argv[2], argv[3], "host");
+  dh.configure(argv[1], argv[2], "host");
   dh.setWriter([](const std::string& frame) {
     std::cout << "S " << frame << std::endl;
     return true;
@@ -47,7 +47,8 @@ int main(int argc, char** argv) {
     say("drive " + std::string(m.from) + " l=" + std::to_string(cmd["l"] | 0) + " active=" + (failsafe.active() ? "1" : "0"));
   });
   ConnectOptions join;
-  if (argc > 5) join.identity = argv[5];
+  const char* room = argc > 3 ? argv[3] : "";
+  if (argc > 4) join.identity = argv[4];
 
   // A command from the room, or from the device itself ("A <cmd>" on stdin, like a sensor timer).
   auto run = [&](const std::string& c, const std::string& from) {
@@ -65,7 +66,7 @@ int main(int argc, char** argv) {
       for (size_t i = 0; i < all.size(); i++) all[i] = static_cast<char>(i);
       say(std::string("send ") + toString(dh.data.send("big", reinterpret_cast<const uint8_t*>(all.data()), all.size())));
     } else if (c == "connect") {
-      say(std::string("connect ") + toString(dh.connect(argc > 4 ? argv[4] : "", join, now)));
+      say(std::string("connect ") + toString(dh.connect(room, join, now)));
     } else if (c == "call") {
       JsonDocument p;
       p["seq"] = 3;
@@ -90,7 +91,7 @@ int main(int argc, char** argv) {
     say("battery asked by " + req.from());
   });
   dh.rpc.handle("fail", [](RpcRequest& req) { req.fail("busy", "Calibrating."); });
-  dh.onEstop([](const Estop& e) { say(e.active ? "estop " + e.reason : std::string("estop cleared")); });
+  dh.onPaused([](const PauseState& p) { say(p ? "paused " + p.reason : std::string("room resumed")); });
   dh.onCapabilities([](const std::vector<std::string>& can) {
     std::string s;
     for (auto& c : can) s += (s.empty() ? "" : ",") + c;
@@ -100,7 +101,7 @@ int main(int argc, char** argv) {
   dh.onParticipantLeft([](const Participant& p) { say("left " + p.identity); });
   dh.onError([](const char* code, const char*, uint32_t retry) { say(std::string("error ") + code + " " + std::to_string(retry)); });
 
-  Result joined = dh.connect(argc > 4 ? argv[4] : "", join, now);
+  Result joined = dh.connect(room, join, now);
   if (joined != Result::Ok) say(std::string("connect refused ") + toString(joined));
 
   // What the core wants done next: an HTTPS request, or the socket.
@@ -118,7 +119,7 @@ int main(int argc, char** argv) {
       serializeJson(r, line);
       std::cout << "H " << line << std::endl;
     }
-    if (dh.takeSocketRequest()) std::cout << "W " << dh.relayUrl() << std::endl;
+    if (dh.takeSocketRequest()) std::cout << "W " << dh.socketUrl() << std::endl;
   };
   pump();
   std::string line;

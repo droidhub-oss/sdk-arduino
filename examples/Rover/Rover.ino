@@ -1,5 +1,5 @@
 // A rover: drives two motors from "drive" commands ({"l":-100..100,"r":...}),
-// stops when commands stop, the driver leaves, the room is e-stopped or the
+// stops when commands stop, the driver leaves, the room is paused or the
 // link drops, sends telemetry every second, and answers "battery".
 //
 // A driver sends commands at 10 to 20 Hz, lossy, repeating the last one:
@@ -55,8 +55,8 @@ void setup() {
 
   dh.rpc.handle("battery", [](droidhub::RpcRequest& req) { req.reply()["volts"] = batteryVolts(); });
 
-  dh.onEstop([](const droidhub::Estop& e) {
-    if (e.active) Serial.printf("e-stop: %s\n", e.reason.c_str());
+  dh.onPaused([](const droidhub::PauseState& p) {
+    if (p) Serial.printf("paused: %s\n", p.reason.c_str());
   });
   dh.onError([](const char* code, const char* message, uint32_t retry) {
     Serial.printf("refused (%s): %s, retrying in %u s\n", code, message, (unsigned)retry);

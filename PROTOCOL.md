@@ -1,67 +1,57 @@
-# DroidHub data relay protocol (v1)
+# DroidHub data protocol
 
-How a client that can't run WebRTC (a microcontroller, say) holds a room
-connection for data: topics, RPC, the e-stop, capabilities and participants.
-No media.
+How everything in a room that isn't video or audio travels: messages on
+topics, RPC, who's in the room, what each connection may do, and the pause.
+Video and audio go over WebRTC, separately; a connection that needs neither
+never opens it.
 
-The client authenticates with DroidHub exactly as every SDK does: its key (an
-API key or a stream key) as a Bearer token to API v2, then
-`POST /api/v2/rooms/:id/connect` for a **connect grant**, the same grant
-`dh.room(id).grant()` returns in the JavaScript SDK. It opens a WebSocket to
-the relay and hands over the grant. The relay joins the room with it through
-the SDK's own transport and carries the connection both ways.
+A client authenticates with the DroidHub API: its key as a Bearer token,
+`POST /api/v2/rooms/:id/connect`, and back comes a **connect grant**. The
+grant's `data` says where to connect and carries a token the API signed:
 
+```json
+{ "data": { "kind": "websocket", "url": "wss://relay.example/v1/connect?room=room_1", "token": "eyJ…" },
+  "transport": { "kind": "livekit", "url": "wss://…", "token": "…" },
+  "identity": "rover-1", "can": ["data.publish", "video.publish"], … }
 ```
-client ──HTTPS, Bearer key──▶ DroidHub API ── grant ──▶ client
-client ◀──WebSocket (JSON), grant──▶ relay ◀──WebRTC, grant's token──▶ room
-```
 
-The relay holds no keys and keeps no state of its own. The media server
-checks the grant's token; the grant decides the identity and what the
-connection may do; the platform's limits, e-stop, revocation and removal apply
-as they do to any connection. Whatever an app means by its connections
-(registering hardware, telemetry, who may drive) stays in that app.
+`transport` is for media and is null when `can` has none. Open `data.url`
+exactly as given: its query lets a load balancer keep a room together.
 
-Endpoint: `wss://<relay>/v1/connect` (plain `ws://` for local development).
+There are two hellos. **Version 2** is for SDKs. **Version 1** is for boards
+(microcontrollers): the relay does their RPC for them and keeps its frames to
+sizes a small WebSocket library can take. Everything else is shared.
 
 ## Framing
 
-- Every frame is a WebSocket **TEXT** message holding one UTF-8 JSON object
-  with a `t` (type) field. Unknown `t` values and unknown fields are ignored
-  on both sides. A message that isn't UTF-8 closes the socket (RFC 6455).
-- A data payload is at most 15 KiB (15,360 bytes) before any encoding.
-- A data payload travels as `text` (a UTF-8 string, used as is) or `b64`
-  (base64 of the bytes). Exactly one of the two. Text can arrive as `b64`: a
-  large one goes that way when its JSON escapes would make it longer.
-- A client's frame is at most 32 KiB, which fits 15 KiB in base64 with its
-  topic and recipients.
-- The relay sends anything over 15 KiB as a **fragmented** WebSocket message
-  (RFC 6455, 5.4) in parts of 4 KiB, and everything else in one part. The
-  ESP32's WebSocket library closes the socket on a single part over 15 KiB,
-  before the client sees it. A client puts the parts together, or ignores a
-  message it has no memory for. 15 KiB of data arrives as 15 to 21 KiB of
-  JSON; a `ready` or an RPC payload can be longer.
+- A frame is a WebSocket **text** message holding one UTF-8 JSON object with a
+  `t` (type). Ignore types and fields you don't know.
+- A message carries at most 15 KiB (15,360 bytes), before any encoding.
+- It travels as `text` (a UTF-8 string, used as is) or `b64` (base64), exactly
+  one of the two. A receiver takes both to mean bytes: text can arrive as
+  `b64`.
+- A client's frame is at most 64 KiB. 15 KiB of base64 always fits. JSON
+  escapes can make text longer than that, so **send text as `b64` when its
+  JSON string would be longer than its base64**.
+- Topics are 1 to 256 characters. `dh.` topics belong to the platform.
 
 ## Client → relay
 
-### `hello`: the first frame, within 10 s of the socket opening
+### `hello`: first, within 10 s
 
 ```json
-{"t":"hello","v":1,"sdk":"arduino/0.1.1","board":"esp32c6","rpc":["battery"],"grant":{…}}
+{"t":"hello","v":2,"sdk":"js/0.10.0","token":"eyJ…"}
+{"t":"hello","v":2,"sdk":"js/0.10.0","ticket":"…"}
+{"t":"hello","v":1,"sdk":"arduino/0.2.0","board":"esp32c6","rpc":["battery"],"token":"eyJ…"}
 ```
 
 | field | |
 |---|---|
-| `v` | protocol version, `1` |
-| `sdk` | SDK name and version, ≤ 64 characters |
-| `board` | optional, ≤ 32 characters |
-| `rpc` | optional: the RPC methods the client answers (≤ 32 names) |
-| `grant` | the connect grant, as the API returned it |
-
-The relay carries grants for its own media servers only, and data only: the
-grant's `can` must be `["data.publish"]` (connect with `can: ["data.publish"]`).
-A grant is good for joining until its `expiresAt`; get a new one for every
-connection.
+| `v` | `2`, or `1` for a board |
+| `sdk` | SDK name and version, up to 64 characters |
+| `token` | the grant's `data.token`. It works once, until the grant expires |
+| `ticket` | instead of a token: the last `ready`'s, to come back after a drop (below) |
+| `board`, `rpc` | boards only: what it is, and the RPC methods it answers (up to 32) |
 
 ### `data`: send on a topic
 
@@ -70,133 +60,169 @@ connection.
 {"t":"data","topic":"blob","b64":"AAEC","to":["pilot"]}
 ```
 
-`reliable` defaults to `true`; `to` (identities) defaults to everyone. It
-needs `data.publish` and fails while the room is e-stopped; a refused message
-gets a `refused` frame.
+`to` is a list of identities; everyone else in the room when left out.
+`reliable` is true when left out: see [Delivery](#delivery). A message the
+relay won't carry is answered with `refused`.
 
-### `handle`: answer another RPC method, after the hello
-
-```json
-{"t":"handle","method":"calibrate"}
-```
-
-### `answer`: the client's answer to a `request`
+### `leave`: goodbye
 
 ```json
-{"t":"answer","id":"…","ok":true,"payload":{"percent":87}}
-{"t":"answer","id":"…","ok":false,"error":{"code":"busy","message":"Calibrating."}}
+{"t":"leave"}
 ```
 
-### `call`: call an RPC method on another connection
-
-```json
-{"t":"call","id":7,"to":"pilot","method":"ack","payload":{"seq":3},"timeoutMs":5000}
-```
-
-`id` is the client's own number or string; the `result` carries it back.
-`timeoutMs` defaults to 10000.
+Ends the connection for good: its ticket stops working. Closing the socket
+without it is a drop, and the client may come back.
 
 ## Relay → client
 
-### `ready`: the connection is in the room
+### `ready`: in the room
 
 ```json
-{"t":"ready","room":"room_1","identity":"rover-1","can":["data.publish"],"estop":null,
- "participants":[{"identity":"pilot","name":"Pilot","can":["data.publish"],"video":null}]}
+{"t":"ready","room":"room_1","identity":"rover-1","can":["data.publish"],"paused":null,
+ "participants":[{"identity":"pilot","name":"Pilot","can":["data.publish"],"video":null}],
+ "ticket":"…"}
 ```
 
-`identity` is the grant token's. The link is up while the socket is open, it
-has had `ready`, and the last `link` said `connected`.
+`participants` is everyone else. Every change after this point arrives as
+`joined`, `left` or `updated`; nothing falls in between. `ticket` is for
+[coming back](#coming-back).
 
-### `data`: a message on a topic
+### `data`: a message
 
 ```json
 {"t":"data","topic":"drive","from":"pilot","text":"{\"l\":60,\"r\":60}"}
 ```
 
-`from` is the sender's identity, or `null` when a server sent it through the
-API (or a newcomer sent it before the room announced it). RPC traffic never
-arrives as `data`.
+`from` is the sender's identity, set by the relay, or null when a server sent
+it through the API. The sender doesn't get its own messages.
 
-### `request`: someone calls one of the client's methods
-
-```json
-{"t":"request","id":"a1b2…","method":"battery","from":"pilot","payload":null}
-```
-
-Answer with `answer` and the same `id` within 9 s, or the caller gets
-`rpc_timeout`. A method the client didn't list never reaches it: the caller
-gets `rpc_unknown_method`.
-
-### `result`: the outcome of the client's `call`
+### The room
 
 ```json
-{"t":"result","id":7,"ok":true,"payload":{"ok":true}}
-{"t":"result","id":7,"ok":false,"error":{"code":"rpc_timeout","message":"…"}}
-```
-
-### `refused`: a `data` frame the room didn't take
-
-```json
-{"t":"refused","topic":"telemetry","code":"estopped","message":"The room is e-stopped: nobody can send data until it's cleared."}
-```
-
-### Room events
-
-```json
-{"t":"estop","estop":{"at":"2026-12-28T12:00:00Z","reason":"Operator pressed stop"}}
-{"t":"estop","estop":null}
-{"t":"can","can":["video.receive"]}
 {"t":"joined","participant":{"identity":"pilot","name":null,"can":["data.publish"],"video":null}}
 {"t":"left","participant":{…}}
 {"t":"updated","participant":{…}}
+{"t":"can","can":["video.receive"]}
+{"t":"paused","paused":{"at":"2026-12-29T10:00:00.000Z","reason":"Maintenance"}}
+{"t":"paused","paused":null}
+```
+
+`can` is what this connection may do from now on. While the room is
+**paused** nobody can send data; messages from the API are held back too. A
+pause is in force on every copy of the relay before the API call that made it
+returns.
+
+### `link`: the room is out of reach
+
+```json
 {"t":"link","state":"reconnecting"}
 {"t":"link","state":"connected"}
 ```
 
-`link` is the relay's own connection to the room: a client must treat
-`reconnecting` like its socket dropping (for a moving machine: stop).
+The socket is fine but the relay has lost touch with the rest of the room.
+Treat it like a dropped connection: nothing arrives and nothing can be sent
+until `connected`.
 
-### `error`: then the relay closes the socket
+### `refused`: one message wasn't sent
+
+```json
+{"t":"refused","topic":"drive","code":"room_paused","message":"…"}
+```
+
+`invalid_request`, `payload_too_large`, `insufficient_capability`,
+`room_paused`, `not_connected`, `rate_limited` (more than 1,000 messages or
+4 MiB a second).
+
+### `hb`: still here
+
+```json
+{"t":"hb"}
+```
+
+Version 2, whenever nothing else was sent for a few seconds. **A client that
+hears nothing at all for 8 seconds should treat the link as dead.** The relay
+finds dead clients with WebSocket pings; answer them.
+
+### `error`: the connection is over
 
 ```json
 {"t":"error","code":"grant_rejected","message":"…","retry":1}
 ```
 
-| code | `retry` (s) | |
-|---|---|---|
-| `bad_hello` | 60 | the first frame wasn't a valid hello, or came too late |
-| `unsupported_transport` | 60 | not a LiveKit grant for this relay's media servers |
-| `data_only` | 60 | the grant allows media: connect with `can: ["data.publish"]` |
-| `grant_rejected` | 1 | the media server refused the grant: get a new one |
-| `superseded` | 10 | the same identity connected to the room again from elsewhere: **don't rejoin** |
-| `removed` | 30 | the connection was removed from the room, or the room was deleted: **don't rejoin** |
-| `unavailable` | 10 | the relay couldn't reach the room |
-| `shutting_down` | 5 | the relay is restarting |
+The socket closes after it. `retry` is how many seconds to wait before trying
+again.
 
-`superseded` and `removed` end the connection: a client reports them to its
-app and doesn't come back by itself, whatever `retry` says (two clients with
-one identity would evict each other forever, and a removal would undo itself).
-`retry` is there for version 0.1.0 of the Arduino library, which rejoins 30 s
-after `removed`.
+| code | what to do |
+|---|---|
+| `shutting_down`, `unavailable`, `too_slow` | come back with the ticket |
+| `grant_rejected` | get a new grant |
+| `superseded` | the same identity connected again. Don't come back |
+| `removed`, `revoked` | taken out by the API, or its key was revoked. Don't come back by itself |
+| `room_closed` | the room was deleted. Don't come back by itself |
+| `room_full`, `too_many_rooms`, `too_many_connections` | wait, then get a new grant |
+| `bad_hello`, `unsupported_version` | a bug, or an SDK that's too old |
 
-Refusals from the API itself (an invalid key, a full room) come back on the
-`connect` request, before the relay is involved, with the API's usual error
-codes.
+## Coming back
 
-Without an `error`, reconnect (with a new grant) after 1 s, doubling to 60 s
-(±20 % jitter) on every drop without a `ready` in between; back to 1 s after a
-`ready`.
+A dropped connection has 60 seconds to come back with its last `ticket`, as
+the same identity with what it could do when it dropped. No new grant is
+needed, and any copy of the relay takes it. Each ticket works once, and each
+`ready` brings the next. To everyone else the connection left and joined
+again.
 
-## Liveness
+Try straight away, then with growing, jittered waits. When a ticket is
+refused (`grant_rejected`) the client needs a new grant.
 
-Both sides ping. The relay sends a WebSocket ping every 5 s and closes a
-socket that misses two pongs. The Arduino library pings every 3 s and treats
-two late pongs (2 s each) as a dead link. A half-dead link (a phone hotspot
-switching upstream) is noticed within about 7 s.
+## Delivery
 
-The relay never queues more than 16 KiB for a client: while a slow link holds
-that much, newer data to it is dropped rather than delivered late. Events, RPC
-and errors are never dropped.
+Messages from one sender arrive in the order they were sent, once each.
+
+- **Reliable** messages arrive unless the connection drops. A client that
+  reads so slowly that 1 MiB waits for it is let go (`too_slow`).
+- **Lossy** messages (`reliable: false`) are for what the next one replaces:
+  stick positions, telemetry. While more than 16 KiB waits for a receiver, only
+  the newest per sender and topic is kept, and sent when its link catches up.
+  An SDK does the same with what it sends.
+
+This is TCP: a lost packet holds up what's behind it until it's sent again.
+A machine must stop by itself when commands stop arriving.
+
+## RPC
+
+**Version 2** does its own, as ordinary messages on `dh.rpc`, sent to one
+identity:
+
+```json
+{"rpc":1,"kind":"req","id":"a1b2","method":"battery","from":"pilot","payload":null}
+{"rpc":1,"kind":"res","id":"a1b2","ok":true,"payload":{"percent":87}}
+{"rpc":1,"kind":"res","id":"a1b2","ok":false,"error":{"code":"busy","message":"Calibrating."}}
+```
+
+Take an answer only from the identity that was called.
+
+**Version 1**, relay → board, then board → relay:
+
+```json
+{"t":"request","id":"…","method":"battery","from":"pilot","payload":null}
+{"t":"answer","id":"…","ok":true,"payload":{"percent":87}}
+```
+
+Answer within 9 seconds. A board makes a call of its own with `call`, and
+gets one `result`:
+
+```json
+{"t":"call","id":7,"to":"pilot","method":"ack","payload":{"seq":3},"timeoutMs":5000}
+{"t":"result","id":7,"ok":true,"payload":{"seen":3}}
+```
+
+`{"t":"handle","method":"calibrate"}` adds a method after the hello. RPC never
+reaches a board as `data`.
+
+## Large messages to a board
+
+The ESP32's WebSocket library hangs up on a single part over 15 KiB, before
+the client sees it. Anything larger goes to a version 1 client as a fragmented
+WebSocket message (RFC 6455, 5.4) in parts of 4 KiB. Put the parts together,
+or ignore a message there's no memory for.
 
 <!-- A copy of data-relay/PROTOCOL.md: keep the two in step. -->

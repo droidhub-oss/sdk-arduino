@@ -10,8 +10,8 @@ const char* toString(FailsafeReason reason) {
       return "timeout";
     case FailsafeReason::SenderLeft:
       return "sender_left";
-    case FailsafeReason::Estop:
-      return "estop";
+    case FailsafeReason::Paused:
+      return "paused";
     case FailsafeReason::Reconnecting:
       return "reconnecting";
     case FailsafeReason::Disconnected:
@@ -32,27 +32,27 @@ const char* toString(FailsafeState state) {
   return "unknown";
 }
 
-Failsafe::Failsafe(FailsafeOptions options, bool linkUp, bool disconnected, bool estopped, uint32_t now)
+Failsafe::Failsafe(FailsafeOptions options, bool linkUp, bool disconnected, bool paused, uint32_t now)
     : options_(std::move(options)) {
   (void)now;
   if (std::find(options_.topics.begin(), options_.topics.end(), "*") != options_.topics.end()) options_.topics.clear();
   // Already unsafe: start stopped, and say so once the caller has had a chance to listen.
-  if (disconnected || !linkUp || estopped) {
+  if (disconnected || !linkUp || paused) {
     state_ = FailsafeState::Stopped;
-    reason_ = disconnected ? FailsafeReason::Disconnected : !linkUp ? FailsafeReason::Reconnecting : FailsafeReason::Estop;
+    reason_ = disconnected ? FailsafeReason::Disconnected : !linkUp ? FailsafeReason::Reconnecting : FailsafeReason::Paused;
     // Like the JavaScript SDK, one made after disconnect() never announces: it's closed at once.
     if (disconnected) closed_ = true;
     else pendingStop_ = true;
   }
 }
 
-void Failsafe::input(const std::string& topic, const std::string& from, bool hasSender, bool linkUp, bool estopped,
+void Failsafe::input(const std::string& topic, const std::string& from, bool hasSender, bool linkUp, bool paused,
                      uint32_t now) {
   if (closed_) return;
   if (!options_.topics.empty() && std::find(options_.topics.begin(), options_.topics.end(), topic) == options_.topics.end())
     return;
-  // Nothing moves while the link is down or the room is e-stopped, whatever arrives.
-  if (!linkUp || estopped) return;
+  // Nothing moves while the link is down or the room is paused, whatever arrives.
+  if (!linkUp || paused) return;
   sender_ = hasSender ? from : std::string();
   hasSender_ = hasSender;
   timerOn_ = options_.timeoutMs > 0;
@@ -79,8 +79,8 @@ void Failsafe::tick(uint32_t now) {
   }
 }
 
-void Failsafe::estop(bool active) {
-  if (active) stop(FailsafeReason::Estop);
+void Failsafe::paused(bool active) {
+  if (active) stop(FailsafeReason::Paused);
 }
 
 void Failsafe::reconnecting() { stop(FailsafeReason::Reconnecting); }
@@ -96,7 +96,7 @@ void Failsafe::participantLeft(const std::string& identity) {
 
 void Failsafe::stop(FailsafeReason reason) {
   if (closed_ || state_ == FailsafeState::Stopped) return;
-  // Silence and a sender leaving only matter once input has started; the e-stop and the link always do.
+  // Silence and a sender leaving only matter once input has started; the pause and the link always do.
   if ((reason == FailsafeReason::Timeout || reason == FailsafeReason::SenderLeft) && state_ != FailsafeState::Active) return;
   timerOn_ = false;
   sender_.clear();

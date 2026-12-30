@@ -15,8 +15,8 @@ enum class FailsafeReason : uint8_t {
   Timeout,
   /** The connection sending the input left the room. */
   SenderLeft,
-  /** The room was e-stopped. */
-  Estop,
+  /** The room was paused. */
+  Paused,
   /** The link dropped (or hasn't come up yet); it's reconnecting. */
   Reconnecting,
   /** disconnect() was called. */
@@ -45,7 +45,7 @@ class Failsafe {
   using ResumeHandler = std::function<void()>;
 
   /** Link: true while the connection is in the room and not reconnecting. */
-  Failsafe(FailsafeOptions options, bool linkUp, bool disconnected, bool estopped, uint32_t now);
+  Failsafe(FailsafeOptions options, bool linkUp, bool disconnected, bool paused, uint32_t now);
 
   FailsafeState state() const { return state_; }
   /** Why it stopped, while it's stopped. */
@@ -55,20 +55,20 @@ class Failsafe {
 
   /**
    * Stop the actuators. Fires once per stop: on silence or the sender leaving
-   * while active, and on the e-stop or the link dropping at any time. A
+   * while active, and on the room being paused or the link dropping at any time. A
    * failsafe made before the connection is in the room starts stopped and
    * fires on the next loop.
    */
   void onStop(StopHandler handler) { stop_.push_back(std::move(handler)); }
-  /** Input arrived again after a stop, with the link up and no e-stop. */
+  /** Input arrived again after a stop, with the link up and the room not paused. */
   void onResume(ResumeHandler handler) { resume_.push_back(std::move(handler)); }
   /** Stop watching. disconnect() closes it too. */
   void close() { closed_ = true; }
 
   // Fed by the library.
-  void input(const std::string& topic, const std::string& from, bool hasSender, bool linkUp, bool estopped, uint32_t now);
+  void input(const std::string& topic, const std::string& from, bool hasSender, bool linkUp, bool paused, uint32_t now);
   void tick(uint32_t now);
-  void estop(bool active);
+  void paused(bool active);
   void reconnecting();
   void disconnected();
   void participantLeft(const std::string& identity);

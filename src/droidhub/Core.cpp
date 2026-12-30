@@ -324,6 +324,8 @@ Result Core::connect(const std::string& roomId, const ConnectOptions& options, u
 void Core::disconnect(uint32_t now) {
   now_ = now;
   if (!started_) return;
+  // Say goodbye, so the ticket stops working: it's not a drop to come back from.
+  if (helloSent_ && writer_) writer_("{\"t\":\"leave\"}");
   started_ = false;
   ended_ = true;
   helloSent_ = false;
@@ -421,8 +423,8 @@ void Core::apiError(int status, const char* body, size_t length, uint32_t retryA
   uint32_t retry;
   if (status == 429) {
     retry = retryAfterSeconds ? retryAfterSeconds : 10;
-  } else if (status == 401 || status == 403 || status == 404 || status == 400) {
-    retry = 60;  // the key, the room or the options: needs someone to change something
+  } else if (status == 401 || status == 403 || status == 404 || status == 400 || status == 426) {
+    retry = 60;  // the key, the room, the options or this library's version: needs someone to change something
   } else if (status == 402) {
     retry = 15 * 60;  // usage_limit_reached, spend_cap_reached: a billing state, changed by a person, not a retry
   } else if (status == 409) {

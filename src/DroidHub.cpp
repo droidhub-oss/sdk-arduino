@@ -83,8 +83,8 @@ droidhub::Result DroidHub::connect(const char* roomId, const droidhub::ConnectOp
 }
 
 void DroidHub::disconnect() {
+  Core::disconnect(millis());  // says goodbye over the socket, so it goes first
   closeSocket();
-  Core::disconnect(millis());
 }
 
 /** Let go of the socket, open or half open. Whoever calls this has told the core, or is about to. */

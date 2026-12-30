@@ -564,6 +564,7 @@ void test_api_refusals_wait_as_long_as_they_deserve() {
   } cases[] = {
       {401, R"({"error":{"code":"unauthorized","message":"nope"}})", 0, "unauthorized:60"},
       {403, R"({"error":{"code":"identity_fixed","message":"x"}})", 0, "identity_fixed:60"},
+      {426, R"({"error":{"code":"sdk_outdated","message":"update"}})", 0, "sdk_outdated:60"},
       {402, R"({"error":{"code":"usage_limit_reached","message":"used up"}})", 0, "usage_limit_reached:900"},
       {409, R"({"error":{"code":"room_full","message":"full"}})", 0, "room_full:30"},
       {429, R"({"error":{"code":"rate_limited","message":"slow"}})", 5, "rate_limited:5"},
@@ -581,6 +582,23 @@ void test_api_refusals_wait_as_long_as_they_deserve() {
     h.advance(1);
   }
   TEST_ASSERT_EQUAL(State::Connecting, h.core.state());
+}
+
+void test_disconnect_says_goodbye() {
+  Harness h;
+  h.ready();
+  h.core.disconnect(h.now);
+  TEST_ASSERT_EQUAL_STRING("leave", h.last()["t"]);
+  size_t before = h.out.size();
+  h.core.disconnect(h.now);
+  TEST_ASSERT_EQUAL_MESSAGE(before, h.out.size(), "once");
+
+  Harness dropped;
+  dropped.ready();
+  dropped.core.closed(dropped.now);
+  before = dropped.out.size();
+  dropped.core.disconnect(dropped.now);
+  TEST_ASSERT_EQUAL_MESSAGE(before, dropped.out.size(), "nowhere to say it");
 }
 
 void test_without_a_ticket_every_connection_gets_a_new_grant() {
@@ -1037,6 +1055,7 @@ int main() {
   RUN_TEST(test_a_stream_key_finds_its_room);
   RUN_TEST(test_connect_checks_like_the_js_sdk);
   RUN_TEST(test_api_refusals_wait_as_long_as_they_deserve);
+  RUN_TEST(test_disconnect_says_goodbye);
   RUN_TEST(test_without_a_ticket_every_connection_gets_a_new_grant);
   RUN_TEST(test_http_timeout_is_set_per_client);
   RUN_TEST(test_ready_puts_the_connection_in_the_room);

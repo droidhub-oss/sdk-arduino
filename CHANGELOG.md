@@ -16,6 +16,8 @@ Data in DroidHub rooms moved to its own WebSocket, for every SDK. **Boards on 0.
 - `revoked` (the board's key was revoked) and `room_closed` (the room was deleted) end the connection, as `removed` and `superseded` do.
 - Every message says who sent it. A newcomer's first ones used to arrive without a sender.
 - The hello carries the grant's token alone, not the whole grant.
+- `disconnect()` says goodbye, so the room knows it isn't a drop.
+- A board whose library is too old (`sdk_outdated`) waits a minute between tries.
 
 ## [0.1.1] - 2026-12-29
 
